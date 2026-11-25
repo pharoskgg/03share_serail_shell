@@ -1,0 +1,41 @@
+[package]
+name = "sharecore"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "sharecore"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sharecore"
+path = "src/main.rs"
+
+# 注意: 本机 GNU 工具链没有 x86_64 的 as，rustc 无法为 raw-dylib 生成导入库，
+# 所以依赖版本需要避开 windows-link / getrandom 0.3+ 的 raw-dylib。
+# 具体版本由 Cargo.lock 钉住，执行 cargo update 前请先确认机器已安装完整 MinGW-w64。
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+dirs = "6"
+fs4 = "0.13"
+futures-util = "0.3"
+portable-pty = "0.9"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serialport = { version = "4", default-features = false }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.24"
+vt100 = "0.15"
+
+[dev-dependencies]
+tempfile = "3"
+
+# 依赖在任务 1 一次性加入以验证链接，后续任务才会逐步使用，期间放行 unused_dependencies 避免噪声
+[lints.cargo]
+unused_dependencies = "allow"

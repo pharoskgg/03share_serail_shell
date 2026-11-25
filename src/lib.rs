@@ -1,0 +1,16 @@
+/* @file
+ * @note    Hangzhou Hikrobot Co., Ltd. All rights reserved.
+ * @brief   sharecore 库入口，导出各模块
+ *
+ * @author  Claude Code
+ * @date    2026/11/25
+ *
+ * @version
+ *  date        |version |author              |message
+ *  :----       |:----   |:----               |:------
+ *  2026/11/25  |V1.0.0  |Claude Code         |create
+ * @warning
+ */
+
+pub mod paths;
+pub mod text;
