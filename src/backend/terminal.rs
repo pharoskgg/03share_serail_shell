@@ -16,6 +16,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use serde_json::Value;
@@ -32,11 +33,100 @@ const READ_BUF_SIZE: usize = 8192;
 const CURSOR_QUERY: &[u8] = b"\x1b[6n";
 const CURSOR_REPLY: &[u8] = b"\x1b[1;1R";
 
-/* master 由后端与 waiter 线程共享：waiter 在子进程退出后 take 并释放它，ConPTY 才会让读端收到 EOF */
+/* waiter 等读线程收尾的最长时间；超时说明读线程卡住，由 waiter 代发 Exited，保证管理器一定收到退出事件 */
+const EXIT_FALLBACK_MS: u64 = 3000;
+
+/* master 由后端与 waiter 线程共享：waiter 在子进程退出后、后端在 close/Drop 时 take 并释放它，
+ * ConPTY 才会关闭 pseudoconsole 并让读端收到 EOF */
 type MasterSlot = Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>;
 
 /* 写端由后端的 write 与读线程(回复 DSR)共用 */
 type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+
+/* 保证 Exited 恰好发送一次，并且 Exited 之后不再有 Output。
+ * 读线程和 waiter(兜底)都会发 Exited，所以发送要串行：只靠 compare_exchange 挡不住
+ * 「读线程已检查标志、尚未发出 Output，waiter 先发了 Exited」这个窗口，需要 send_lock 把检查与发送合成一步 */
+struct ExitGate {
+    sent: AtomicBool,
+    send_lock: Mutex<()>,
+}
+
+impl ExitGate {
+    fn new() -> Self {
+        Self {
+            sent: AtomicBool::new(false),
+            send_lock: Mutex::new(()),
+        }
+    }
+
+    /* 返回 false 表示接收端已经没了；Exited 之后到达的输出被丢弃，仍返回 true */
+    fn send_output(&self, events: &Sender<BackendEvent>, data: Vec<u8>) -> bool {
+        let _guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.sent.load(Ordering::Acquire) {
+            return true;
+        }
+        events.blocking_send(BackendEvent::Output(data)).is_ok()
+    }
+
+    /* waiter 兜底用：send_lock 被占用说明读线程正在发送(例如消费者慢、通道满的背压)，它还在推进，
+     * 此时抢发 Exited 会让读线程后面的输出被丢弃，所以放弃本轮，返回 false 让调用者继续等。
+     * 拿到锁才发送(同样只有第一个会发)，返回 true */
+    fn try_send_exited(&self, events: &Sender<BackendEvent>, code: Option<i32>) -> bool {
+        let _guard = match self.send_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        if self
+            .sent
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let _ = events.blocking_send(BackendEvent::Exited(code));
+        }
+        true
+    }
+
+    /* 只有第一个调用者会真正发送；接收端已经没了时静默 */
+    fn send_exited(&self, events: &Sender<BackendEvent>, code: Option<i32>) {
+        let _guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self
+            .sent
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let _ = events.blocking_send(BackendEvent::Exited(code));
+        }
+    }
+}
+
+/* 取出并释放 master，释放放在独立线程里：ClosePseudoConsole 可能阻塞，不能拖住调用者(waiter、close、Drop)。
+ * 先出锁再 drop，避免挡住 resize。master 已被取走时什么都不做 */
+fn release_master(master: &MasterSlot) {
+    let taken = master.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(taken) = taken {
+        /* 线程创建失败时闭包被丢弃，master 在这里同步释放，仍然不会泄漏 */
+        let _ = thread::Builder::new()
+            .name("terminal-release".to_string())
+            .spawn(move || drop(taken));
+    }
+}
+
+/* waiter 的收尾：退出码已经交给读线程，这里等读线程结束(done_rx 断开即表示读线程已退出)。
+ * 超时说明读线程没有按时收尾，由 waiter 代发 Exited */
+fn finish_exit(
+    done_rx: &std_mpsc::Receiver<()>,
+    timeout: Duration,
+    events: &Sender<BackendEvent>,
+    gate: &ExitGate,
+    code: Option<i32>,
+) {
+    while let Err(std_mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(timeout) {
+        if gate.try_send_exited(events, code) {
+            return;
+        }
+    }
+}
 
 /* 终端 open 参数解析结果 */
 struct TerminalParams {
@@ -176,19 +266,30 @@ impl BackendFactory for TerminalFactory {
 
         let master: MasterSlot = Arc::new(Mutex::new(Some(pair.master)));
         let exited = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(ExitGate::new());
         let (code_tx, code_rx) = std_mpsc::channel::<Option<i32>>();
+        /* 读线程退出时 done_tx 被丢弃，waiter 的 recv_timeout 随之返回 Disconnected */
+        let (done_tx, done_rx) = std_mpsc::channel::<()>();
 
         let waiter_master = Arc::clone(&master);
         let waiter_exited = Arc::clone(&exited);
+        let waiter_gate = Arc::clone(&gate);
+        let waiter_events = events.clone();
         thread::Builder::new()
             .name("terminal-waiter".to_string())
             .spawn(move || {
                 let code = child.wait().ok().map(|status| status.exit_code() as i32);
                 waiter_exited.store(true, Ordering::Release);
-                /* 先出锁再释放：ConPTY 关闭可能阻塞，不能挡住 resize 的取锁 */
-                let released = waiter_master.lock().ok().and_then(|mut slot| slot.take());
-                drop(released);
+                /* 先交退出码再释放 master：ClosePseudoConsole 即使一直不返回，读线程也已拿到退出码 */
                 let _ = code_tx.send(code);
+                release_master(&waiter_master);
+                finish_exit(
+                    &done_rx,
+                    Duration::from_millis(EXIT_FALLBACK_MS),
+                    &waiter_events,
+                    &waiter_gate,
+                    code,
+                );
             })
             .map_err(|e| BackendError::Io(e.to_string()))?;
 
@@ -196,7 +297,8 @@ impl BackendFactory for TerminalFactory {
             .name("terminal-reader".to_string())
             .spawn({
                 let writer = Arc::clone(&writer);
-                move || reader_loop(reader, writer, events, code_rx)
+                let gate = Arc::clone(&gate);
+                move || reader_loop(reader, writer, events, gate, code_rx, done_tx)
             })
             .map_err(|e| BackendError::Io(e.to_string()))?;
 
@@ -212,13 +314,16 @@ impl BackendFactory for TerminalFactory {
 }
 
 /* 读线程：保证事件顺序是「剩余 Output，然后恰好一个 Exited」。
- * ConPTY 在子进程退出后不会自行给读端 EOF，要等 waiter 释放 master 才会 EOF，
- * 所以退出码由 waiter 通过 code_rx 交接，读线程读到 EOF 或错误后再发 Exited */
+ * ConPTY 在子进程退出后不会自行给读端 EOF，要等 master 被释放(waiter 或 close/Drop)才会 EOF，
+ * 所以退出码由 waiter 通过 code_rx 交接，读线程读到 EOF 或错误后再发 Exited。
+ * _done 只用于在读线程结束时断开，通知 waiter 不必再兜底 */
 fn reader_loop(
     mut reader: Box<dyn Read + Send>,
     writer: SharedWriter,
     events: Sender<BackendEvent>,
+    gate: Arc<ExitGate>,
     code_rx: std_mpsc::Receiver<Option<i32>>,
+    _done: std_mpsc::Sender<()>,
 ) {
     let mut buf = [0u8; READ_BUF_SIZE];
     let mut receiver_alive = true;
@@ -239,7 +344,7 @@ fn reader_loop(
                     continue;
                 }
                 /* 接收端没了也继续读空，否则 ConPTY 的关闭可能因输出没被读走而阻塞 waiter */
-                if receiver_alive && events.blocking_send(BackendEvent::Output(chunk)).is_err() {
+                if receiver_alive && !gate.send_output(&events, chunk) {
                     receiver_alive = false;
                 }
             }
@@ -248,7 +353,7 @@ fn reader_loop(
         }
     }
     let code = code_rx.recv().unwrap_or(None);
-    let _ = events.blocking_send(BackendEvent::Exited(code));
+    gate.send_exited(&events, code);
 }
 
 /* 若 chunk 含光标位置查询，则回复并返回去掉查询后的内容；不含则返回 None。
@@ -313,11 +418,14 @@ impl SessionBackend for TerminalBackend {
         Ok(())
     }
 
-    /* kill 的错误被忽略：子进程可能已退出，而且 portable-pty 的 Windows kill 成功时也会返回 Err */
+    /* kill 的结果被忽略：子进程可能已退出，而且 portable-pty 的 WinChildKiller::kill 成功时反而返回 Err。
+     * 所以清理不能依赖 kill 的结果，这里同时释放 master：即使子进程一直不退出，pseudoconsole 也会被关闭，
+     * ClosePseudoConsole 还会终止挂在它上面的进程 */
     fn close(&mut self) -> Result<(), BackendError> {
         if !self.closed {
             self.closed = true;
             let _ = self.killer.kill();
+            release_master(&self.master);
         }
         Ok(())
     }
@@ -339,7 +447,6 @@ mod tests {
     use super::*;
     use crate::text::TextView;
     use serde_json::json;
-    use std::time::Duration;
     use tokio::sync::mpsc::{channel, Receiver};
     use tokio::time::timeout;
 
@@ -486,14 +593,155 @@ mod tests {
         assert_channel_closed(&mut rx).await;
     }
 
+    /* 接收端消失后，读线程与 waiter 都必须退出并放掉各自持有的 Sender。
+     * WeakSender 不占用引用计数，upgrade 失败就证明所有强引用(两个线程里的 Sender)都已释放 */
     #[tokio::test]
     async fn terminal_receiver_dropped_stops_quietly() {
         let (tx, rx) = channel(1);
+        let weak = tx.downgrade();
         let mut backend = TerminalFactory.open(&command_params(TWO_ECHOS), tx).unwrap();
         drop(rx);
-        /* 读线程发现接收端消失后应安静退出，随后关闭仍然是 Ok */
-        std::thread::sleep(Duration::from_millis(500));
+
+        timeout(LIMIT, async {
+            while weak.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("threads still hold the event sender after the receiver was dropped");
+
         assert!(backend.close().is_ok());
+    }
+
+    /* 读线程与 waiter(兜底)竞争发 Exited：无论谁先到，都只能有一个 Exited，并且它之后不再有 Output */
+    #[test]
+    fn exit_gate_sends_exited_once_and_drops_later_output() {
+        for _ in 0..50 {
+            let (tx, mut rx) = channel(1024);
+            let gate = Arc::new(ExitGate::new());
+
+            let reader = {
+                let (tx, gate) = (tx.clone(), Arc::clone(&gate));
+                thread::spawn(move || {
+                    for i in 0..100u8 {
+                        gate.send_output(&tx, vec![i]);
+                    }
+                    gate.send_exited(&tx, Some(1));
+                    for i in 0..100u8 {
+                        gate.send_output(&tx, vec![i]);
+                    }
+                })
+            };
+            let waiter = {
+                let (tx, gate) = (tx.clone(), Arc::clone(&gate));
+                thread::spawn(move || gate.send_exited(&tx, Some(2)))
+            };
+            drop(tx);
+            reader.join().unwrap();
+            waiter.join().unwrap();
+
+            let mut events = Vec::new();
+            while let Some(event) = rx.blocking_recv() {
+                events.push(event);
+            }
+            let exited: Vec<usize> = events
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| matches!(e, BackendEvent::Exited(_)))
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(exited.len(), 1, "events: {events:?}");
+            assert_eq!(exited[0], events.len() - 1, "Output after Exited: {events:?}");
+        }
+    }
+
+    /* 读线程卡住(done 一直不断开)时，waiter 超时后必须代发 Exited，并且不会和读线程重复 */
+    #[test]
+    fn finish_exit_falls_back_when_reader_stuck() {
+        let (tx, mut rx) = channel(8);
+        let gate = ExitGate::new();
+        let (done_tx, done_rx) = std_mpsc::channel::<()>();
+
+        finish_exit(&done_rx, Duration::from_millis(50), &tx, &gate, Some(7));
+        gate.send_exited(&tx, Some(9));
+        drop((tx, done_tx));
+
+        assert_eq!(rx.blocking_recv(), Some(BackendEvent::Exited(Some(7))));
+        assert_eq!(rx.blocking_recv(), None);
+    }
+
+    /* 读线程正占着发送锁(慢消费者背压)时，waiter 兜底不能抢发 Exited，否则读线程后面的输出会被丢弃。
+     * 等读线程自己发完 Exited 后，waiter 不再补发 */
+    #[test]
+    fn finish_exit_waits_while_reader_is_sending() {
+        let (tx, mut rx) = channel(8);
+        let gate = Arc::new(ExitGate::new());
+        let (done_tx, done_rx) = std_mpsc::channel::<()>();
+
+        let waiter = {
+            let (tx, gate) = (tx.clone(), Arc::clone(&gate));
+            thread::spawn(move || finish_exit(&done_rx, Duration::from_millis(30), &tx, &gate, Some(2)))
+        };
+
+        let guard = gate.send_lock.lock().unwrap();
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            !gate.sent.load(Ordering::Acquire),
+            "waiter sent Exited while the reader held the lock"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "waiter sent Exited while the reader held the lock"
+        );
+        drop(guard);
+
+        /* 锁释放后读线程与 waiter 谁先发都可以，但只能发一次 */
+        gate.send_exited(&tx, Some(1));
+        drop(done_tx);
+        waiter.join().unwrap();
+        drop(tx);
+
+        let mut exited = 0;
+        while let Some(event) = rx.blocking_recv() {
+            assert!(matches!(event, BackendEvent::Exited(_)), "unexpected event: {event:?}");
+            exited += 1;
+        }
+        assert_eq!(exited, 1);
+    }
+
+    /* 读线程已经正常结束(done 断开)时，waiter 不能再发 Exited */
+    #[test]
+    fn finish_exit_stays_silent_when_reader_finished() {
+        let (tx, mut rx) = channel(8);
+        let gate = ExitGate::new();
+        let (done_tx, done_rx) = std_mpsc::channel::<()>();
+        drop(done_tx);
+
+        finish_exit(&done_rx, Duration::from_secs(5), &tx, &gate, Some(7));
+        drop(tx);
+
+        assert_eq!(rx.blocking_recv(), None);
+    }
+
+    /* close 要自己释放 master，不依赖子进程退出：释放后 resize 返回 exited */
+    #[tokio::test]
+    async fn terminal_close_releases_master() {
+        let (tx, mut rx) = channel(256);
+        let mut backend = TerminalFactory.open(&json!({ "program": SHELL }), tx).unwrap();
+        backend.close().unwrap();
+
+        timeout(LIMIT, async {
+            while backend.resize(90, 20).is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("master was not released by close");
+        assert!(matches!(backend.resize(90, 20), Err(BackendError::Io(_))));
+
+        let events = collect_until_exited(&mut rx).await;
+        assert!(matches!(events.last(), Some(BackendEvent::Exited(_))));
+        assert_channel_closed(&mut rx).await;
     }
 
     #[tokio::test]
