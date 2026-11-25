@@ -1,0 +1,11 @@
+
+# Local shared terminal MCP credentials
+/.shared-terminal/
+# 本地 Claude 设置
+/.claude/settings.local.json
+
+# 参考源码（tmux 等），不纳入版本库
+/refs/
+
+# Rust 构建产物
+/target/
