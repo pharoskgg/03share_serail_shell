@@ -12,6 +12,9 @@
  * @warning
  */
 
+/* OSC 内容的最大缓冲长度；超过仍没有 BEL 或 ESC \ 时视为坏序列并丢弃，避免之后的正文被一直吞掉 */
+const MAX_OSC_LEN: usize = 4096;
+
 /* ANSI 转义序列的解析状态，跨 push 保留，因为 PTY 读取边界可能落在序列中间 */
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum AnsiState {
@@ -34,6 +37,8 @@ enum AnsiState {
 #[derive(Debug, Default)]
 pub struct AnsiStripper {
     state: AnsiState,
+    /* 当前 OSC 已吞掉的内容字节数，用于 MAX_OSC_LEN 上限判断 */
+    osc_len: usize,
 }
 
 impl AnsiStripper {
@@ -58,7 +63,8 @@ impl AnsiStripper {
         out
     }
 
-    /* 处理单个字节；需要把字节交给 Normal 状态重新处理时通过递归调用完成，递归深度最多 1 层 */
+    /* 处理单个字节；序列被破坏时把字节交给新状态重新处理，通过递归调用完成。
+     * 最深链路是 OscEsc -> Esc -> Normal，递归深度最多 2 层，每层都会切换到不同状态，不会无限递归 */
     fn feed(&mut self, byte: u8, out: &mut Vec<u8>) {
         match self.state {
             AnsiState::Normal => match byte {
@@ -69,7 +75,10 @@ impl AnsiStripper {
             },
             AnsiState::Esc => match byte {
                 b'[' => self.state = AnsiState::Csi,
-                b']' => self.state = AnsiState::Osc,
+                b']' => {
+                    self.state = AnsiState::Osc;
+                    self.osc_len = 0;
+                }
                 /* 连续 ESC 时以最后一个为准 */
                 0x1B => {}
                 /* 0x20-0x2F 是中间字节，`(` `)` 选字符集属于此类，后面还跟一个 designator */
@@ -101,7 +110,13 @@ impl AnsiStripper {
             AnsiState::Osc => match byte {
                 0x07 => self.state = AnsiState::Normal,
                 0x1B => self.state = AnsiState::OscEsc,
-                _ => {}
+                _ => {
+                    self.osc_len += 1;
+                    /* 超长且没有终止符，多半是坏序列，丢弃已吞的内容并恢复输出 */
+                    if self.osc_len > MAX_OSC_LEN {
+                        self.state = AnsiState::Normal;
+                    }
+                }
             },
             AnsiState::OscEsc => match byte {
                 b'\\' => self.state = AnsiState::Normal,
@@ -214,6 +229,14 @@ impl TextView {
         let stripped = self.stripper.push(input);
         self.decoder.push(&stripped)
     }
+
+    /**
+     * @brief  流结束时输出解码器里残留的不完整字节，避免末尾的半个 UTF-8 字符凭空消失
+     * @return 残留字节的 `\xNN` 形式；没有残留时为空字符串
+     */
+    pub fn finish(&mut self) -> String {
+        self.decoder.finish()
+    }
 }
 
 #[cfg(test)]
@@ -256,5 +279,58 @@ mod tests {
         let mut decoder = Utf8HexDecoder::new();
         assert_eq!(decoder.push(&[0xE4, 0xB8]), "");
         assert_eq!(decoder.finish(), "\\xE4\\xB8");
+    }
+
+    /* 多字节序列中途遇到非续字节时，已收到的前缀必须按非法字节输出，后面的字节照常解码 */
+    #[test]
+    fn decode_invalid_midsequence() {
+        let mut decoder = Utf8HexDecoder::new();
+        let mut out = decoder.push(&[0xE4, 0xB8]);
+        out.push_str(&decoder.push(&[0x41]));
+        assert_eq!(out, "\\xE4\\xB8A");
+    }
+
+    /* OSC 也可以用 ESC \ (ST) 结尾，和 BEL 结尾同样常见 */
+    #[test]
+    fn strip_osc_st_terminator() {
+        let mut stripper = AnsiStripper::new();
+        assert_eq!(stripper.push(b"\x1b]0;t\x1b\\ok"), b"ok");
+    }
+
+    #[test]
+    fn strip_osc_split() {
+        let mut stripper = AnsiStripper::new();
+        let mut out = stripper.push(b"a\x1b]0;ti");
+        out.extend(stripper.push(b"tle\x07b"));
+        assert_eq!(out, b"ab");
+    }
+
+    #[test]
+    fn strip_two_byte_esc() {
+        let mut stripper = AnsiStripper::new();
+        assert_eq!(stripper.push(b"a\x1b7b\x1b(Bc"), b"abc");
+    }
+
+    #[test]
+    fn strip_keeps_crlf_tab_drops_other_c0() {
+        let mut stripper = AnsiStripper::new();
+        assert_eq!(stripper.push(b"a\r\n\tb\x00\x07\x7fc"), b"a\r\n\tbc");
+    }
+
+    /* 没有终止符的 OSC 不能无限吞字节，否则一个坏序列会让之后的输出全部消失 */
+    #[test]
+    fn strip_unterminated_osc_capped() {
+        let mut stripper = AnsiStripper::new();
+        let mut out = stripper.push(b"\x1b]0;");
+        out.extend(stripper.push(&vec![b'x'; 5000]));
+        out.extend(stripper.push(b"after"));
+        assert!(out.ends_with(b"after"));
+    }
+
+    #[test]
+    fn textview_finish_flushes() {
+        let mut view = TextView::new();
+        assert_eq!(view.push(&"中".as_bytes()[0..2]), "");
+        assert_eq!(view.finish(), "\\xE4\\xB8");
     }
 }
