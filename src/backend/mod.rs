@@ -12,15 +12,76 @@
  * @warning
  */
 
+pub mod serial;
 pub mod terminal;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use tokio::sync::mpsc::Sender;
 
+pub use serial::SerialFactory;
 pub use terminal::TerminalFactory;
+
+/* 保证 Exited 恰好发送一次，并且 Exited 之后不再有 Output。
+ * 终端的读线程和 waiter(兜底)都会发 Exited，所以发送要串行：只靠 compare_exchange 挡不住
+ * 「读线程已检查标志、尚未发出 Output，waiter 先发了 Exited」这个窗口，需要 send_lock 把检查与发送合成一步。
+ * 串口后端复用同一套约束，保证各后端对 Exited 的语义一致 */
+pub(crate) struct ExitGate {
+    pub(crate) sent: AtomicBool,
+    pub(crate) send_lock: Mutex<()>,
+}
+
+impl ExitGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            sent: AtomicBool::new(false),
+            send_lock: Mutex::new(()),
+        }
+    }
+
+    /* 返回 false 表示接收端已经没了；Exited 之后到达的输出被丢弃，仍返回 true */
+    pub(crate) fn send_output(&self, events: &Sender<BackendEvent>, data: Vec<u8>) -> bool {
+        let _guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.sent.load(Ordering::Acquire) {
+            return true;
+        }
+        events.blocking_send(BackendEvent::Output(data)).is_ok()
+    }
+
+    /* waiter 兜底用：send_lock 被占用说明读线程正在发送(例如消费者慢、通道满的背压)，它还在推进，
+     * 此时抢发 Exited 会让读线程后面的输出被丢弃，所以放弃本轮，返回 false 让调用者继续等。
+     * 拿到锁才发送(同样只有第一个会发)，返回 true */
+    pub(crate) fn try_send_exited(&self, events: &Sender<BackendEvent>, code: Option<i32>) -> bool {
+        let _guard = match self.send_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        if self
+            .sent
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let _ = events.blocking_send(BackendEvent::Exited(code));
+        }
+        true
+    }
+
+    /* 只有第一个调用者会真正发送；接收端已经没了时静默 */
+    pub(crate) fn send_exited(&self, events: &Sender<BackendEvent>, code: Option<i32>) {
+        let _guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self
+            .sent
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let _ = events.blocking_send(BackendEvent::Exited(code));
+        }
+    }
+}
 
 /* 后端通过 channel 上报给会话管理器的事件；顺序约定：先发完所有 Output，最后恰好一个 Exited */
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,11 +211,12 @@ impl Registry {
 
     /**
      * @brief  创建带内置后端的注册表
-     * @return 已注册 terminal 的 Registry
+     * @return 已注册 terminal 与 serial 的 Registry
      */
     pub fn with_builtin() -> Registry {
         let mut registry = Registry::new();
         registry.register(Arc::new(TerminalFactory));
+        registry.register(Arc::new(SerialFactory::new()));
         registry
     }
 }
@@ -168,12 +230,15 @@ mod tests {
         let registry = Registry::with_builtin();
         assert!(registry.get("nope").is_none());
         assert!(registry.get("terminal").is_some());
+        assert!(registry.get("serial").is_some());
     }
 
     #[test]
     fn registry_kinds_lists_registered() {
         assert!(Registry::new().kinds().is_empty());
-        assert_eq!(Registry::with_builtin().kinds(), vec!["terminal"]);
+        let mut kinds = Registry::with_builtin().kinds();
+        kinds.sort_unstable();
+        assert_eq!(kinds, vec!["serial", "terminal"]);
     }
 
     #[test]

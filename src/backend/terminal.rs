@@ -22,7 +22,7 @@ use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, Pt
 use serde_json::Value;
 use tokio::sync::mpsc::Sender;
 
-use super::{BackendError, BackendEvent, BackendFactory, SessionBackend};
+use super::{BackendError, BackendEvent, BackendFactory, ExitGate, SessionBackend};
 
 const DEFAULT_COLS: u16 = 120;
 const DEFAULT_ROWS: u16 = 30;
@@ -42,63 +42,6 @@ type MasterSlot = Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>;
 
 /* 写端由后端的 write 与读线程(回复 DSR)共用 */
 type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
-
-/* 保证 Exited 恰好发送一次，并且 Exited 之后不再有 Output。
- * 读线程和 waiter(兜底)都会发 Exited，所以发送要串行：只靠 compare_exchange 挡不住
- * 「读线程已检查标志、尚未发出 Output，waiter 先发了 Exited」这个窗口，需要 send_lock 把检查与发送合成一步 */
-struct ExitGate {
-    sent: AtomicBool,
-    send_lock: Mutex<()>,
-}
-
-impl ExitGate {
-    fn new() -> Self {
-        Self {
-            sent: AtomicBool::new(false),
-            send_lock: Mutex::new(()),
-        }
-    }
-
-    /* 返回 false 表示接收端已经没了；Exited 之后到达的输出被丢弃，仍返回 true */
-    fn send_output(&self, events: &Sender<BackendEvent>, data: Vec<u8>) -> bool {
-        let _guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if self.sent.load(Ordering::Acquire) {
-            return true;
-        }
-        events.blocking_send(BackendEvent::Output(data)).is_ok()
-    }
-
-    /* waiter 兜底用：send_lock 被占用说明读线程正在发送(例如消费者慢、通道满的背压)，它还在推进，
-     * 此时抢发 Exited 会让读线程后面的输出被丢弃，所以放弃本轮，返回 false 让调用者继续等。
-     * 拿到锁才发送(同样只有第一个会发)，返回 true */
-    fn try_send_exited(&self, events: &Sender<BackendEvent>, code: Option<i32>) -> bool {
-        let _guard = match self.send_lock.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return false,
-        };
-        if self
-            .sent
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            let _ = events.blocking_send(BackendEvent::Exited(code));
-        }
-        true
-    }
-
-    /* 只有第一个调用者会真正发送；接收端已经没了时静默 */
-    fn send_exited(&self, events: &Sender<BackendEvent>, code: Option<i32>) {
-        let _guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if self
-            .sent
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            let _ = events.blocking_send(BackendEvent::Exited(code));
-        }
-    }
-}
 
 /* 取出并释放 master，释放放在独立线程里：ClosePseudoConsole 可能阻塞，不能拖住调用者(waiter、close、Drop)。
  * 先出锁再 drop，避免挡住 resize。master 已被取走时什么都不做 */
