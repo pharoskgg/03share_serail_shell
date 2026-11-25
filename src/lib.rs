@@ -12,6 +12,7 @@
  * @warning
  */
 
+pub mod backend;
 pub mod log;
 pub mod paths;
 pub mod session;
