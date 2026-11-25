@@ -16,7 +16,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -36,6 +36,12 @@ const CLOSE_WAIT_MS: u64 = 200;
 
 /* 重连等待被切成小步，每步检查一次 stop，close 才能在 CLOSE_WAIT_MS 内叫醒睡眠中的读线程 */
 const SLEEP_STEP_MS: u64 = 20;
+
+/* write 连续这么久没有写出任何字节就放弃，多半是硬件流控被对端卡住；已经写出的字节不撤回 */
+const WRITE_STALL_MS: u64 = 2000;
+
+/* 一次写调用没有进展后的歇息时间，避免 Ok(0) 立即返回的实现把 CPU 打满 */
+const WRITE_RETRY_PAUSE_MS: u64 = 5;
 
 /* 可读写的串口抽象；真实串口与测试用的内存串口都实现它。
  * 用 blanket impl 是为了让 serialport 的 Box<dyn SerialPort> 与 mock 不必各写一遍空实现 */
@@ -288,6 +294,7 @@ impl BackendFactory for SerialFactory {
             }),
             stop: AtomicBool::new(false),
             writers_waiting: AtomicUsize::new(0),
+            readers_waiting: AtomicUsize::new(0),
             gate: ExitGate::new(),
         });
         /* 读线程结束时 done_tx 被丢弃，close 的 recv_timeout 随之返回 */
@@ -320,14 +327,21 @@ struct Link {
 }
 
 struct Shared {
-    /* 读线程与 write 共用端口。读线程只在一次 read 调用期间持锁，该调用被 READ_TIMEOUT_MS 限制，
-     * 所以 write 最多等约 50 ms。没有用 try_clone 拆成读写两个句柄，是因为 PortIo 不要求可克隆，
+    /* 读线程与 write 共用端口，双方都只在「一次底层调用」期间持锁：
+     * 读线程每次持锁只做一次 read，被 READ_TIMEOUT_MS 限制，所以 write 最多等约 50 ms；
+     * write 把数据拆成多次 port.write，每次持锁只做一次调用(受 serialport 写超时限制)，
+     * 所以读线程最多等一次写调用，长数据或被流控卡住的写入不会让读线程停读。
+     * write 不调用 flush：Windows 的 FlushFileBuffers 不受 COMMTIMEOUTS 约束，Unix 的 tcdrain 会一直阻塞到
+     * 数据发完，硬件流控卡住时会在锁内无限等待并拖死整个会话；串口驱动本身会把已提交的字节发出去。
+     * 没有用 try_clone 拆成读写两个句柄，是因为 PortIo 不要求可克隆，
      * 这样内存 mock 与真实串口走同一条路径，测试覆盖的就是生产代码 */
     link: Mutex<Link>,
     stop: AtomicBool,
-    /* std 的 Mutex 不保证公平，读线程释放锁后立刻再抢会饿死 write；
-     * write 排队时读线程让出，write 拿到锁后再继续读 */
+    /* std 的 Mutex 不保证公平，一方释放锁后立刻再抢会饿死另一方：
+     * write 排队时读线程让出(yield_to_writers)，读线程排队时 write 在两次写调用之间让出(yield_to_readers)。
+     * 计数只覆盖「等锁」这一小段，让出方等待时不持锁，所以不会互相等死 */
     writers_waiting: AtomicUsize,
+    readers_waiting: AtomicUsize,
     gate: ExitGate,
 }
 
@@ -346,7 +360,9 @@ enum Step {
 
 /* 读一次：持锁时间不超过一次 read 调用。超时、Ok(0)、被信号打断都不是错误；其他错误视为断线并摘掉端口 */
 fn read_step(shared: &Shared, buf: &mut [u8]) -> Step {
+    shared.readers_waiting.fetch_add(1, Ordering::AcqRel);
     let mut link = shared.link.lock().unwrap_or_else(|e| e.into_inner());
+    shared.readers_waiting.fetch_sub(1, Ordering::AcqRel);
     if let Some(msg) = link.lost.take() {
         return Step::Lost(msg);
     }
@@ -373,6 +389,12 @@ fn read_step(shared: &Shared, buf: &mut [u8]) -> Step {
 
 fn yield_to_writers(shared: &Shared) {
     while shared.writers_waiting.load(Ordering::Acquire) > 0 && !shared.stop.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn yield_to_readers(shared: &Shared) {
+    while shared.readers_waiting.load(Ordering::Acquire) > 0 && !shared.stop.load(Ordering::Acquire) {
         thread::sleep(Duration::from_millis(1));
     }
 }
@@ -465,26 +487,53 @@ impl SessionBackend for SerialBackend {
         if self.closed {
             return Err(BackendError::Io("closed".to_string()));
         }
-        self.shared.writers_waiting.fetch_add(1, Ordering::AcqRel);
-        let mut link = self.shared.link.lock().unwrap_or_else(|e| e.into_inner());
-        self.shared.writers_waiting.fetch_sub(1, Ordering::AcqRel);
+        let shared = &self.shared;
+        let mut offset = 0;
+        let mut last_progress = Instant::now();
+        while offset < data.len() {
+            /* 每轮只在一次 port.write 期间持锁，读线程可以在两轮之间插进来 */
+            let no_progress = {
+                shared.writers_waiting.fetch_add(1, Ordering::AcqRel);
+                let mut link = shared.link.lock().unwrap_or_else(|e| e.into_inner());
+                shared.writers_waiting.fetch_sub(1, Ordering::AcqRel);
 
-        let Some(port) = link.port.as_mut() else {
-            return Err(BackendError::Io("disconnected".to_string()));
-        };
-        match port.write_all(data).and_then(|_| port.flush()) {
-            Ok(()) => Ok(()),
-            /* 写超时多半是硬件流控把发送卡住了，端口本身还在，不当作断线 */
-            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-                Err(BackendError::Io(e.to_string()))
+                let Some(port) = link.port.as_mut() else {
+                    return Err(BackendError::Io("disconnected".to_string()));
+                };
+                match port.write(&data[offset..]) {
+                    Ok(n) if n > 0 => {
+                        offset += n;
+                        last_progress = Instant::now();
+                        false
+                    }
+                    /* Windows 的 WriteFile 超时会报告 0 字节，std 的 write_all 会把它变成 WriteZero；
+                     * 这些都只说明发送被卡住(多半是流控)，端口还在，不当作断线 */
+                    Ok(_) => true,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::WriteZero | ErrorKind::Interrupted
+                        ) =>
+                    {
+                        true
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        link.port = None;
+                        link.lost = Some(msg.clone());
+                        return Err(BackendError::Io(msg));
+                    }
+                }
+            };
+            if no_progress {
+                if last_progress.elapsed() >= Duration::from_millis(WRITE_STALL_MS) {
+                    return Err(BackendError::Io("write stalled".to_string()));
+                }
+                thread::sleep(Duration::from_millis(WRITE_RETRY_PAUSE_MS));
             }
-            Err(e) => {
-                let msg = e.to_string();
-                link.port = None;
-                link.lost = Some(msg.clone());
-                Err(BackendError::Io(msg))
-            }
+            yield_to_readers(shared);
         }
+        Ok(())
     }
 
     fn resize(&mut self, _cols: u16, _rows: u16) -> Result<(), BackendError> {
@@ -566,7 +615,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::collections::VecDeque;
-    use std::time::Instant;
+    use tokio::sync::mpsc::error::TryRecvError;
     use tokio::sync::mpsc::{channel, Receiver};
     use tokio::time::timeout;
 
@@ -580,7 +629,15 @@ mod tests {
     struct MockState {
         reads: VecDeque<io::Result<Vec<u8>>>,
         written: Vec<u8>,
+        /* 下一次 write 返回该错误，只生效一次 */
         write_error: Option<ErrorKind>,
+        /* 每次 write 最多接受的字节数，None 为全部接受 */
+        write_limit: Option<usize>,
+        /* 每次 write 调用的耗时，模拟低波特率下慢速发送 */
+        write_delay: Duration,
+        /* 为 true 时 write 一律返回 Ok(0)，模拟流控把发送卡死 */
+        write_zero: bool,
+        flush_calls: usize,
         dropped: bool,
     }
 
@@ -614,15 +671,28 @@ mod tests {
 
     impl Write for MockPort {
         fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            let mut state = self.state.lock().unwrap();
-            if let Some(kind) = state.write_error.take() {
-                return Err(io::Error::new(kind, "write failed"));
+            let (delay, zero, limit) = {
+                let mut state = self.state.lock().unwrap();
+                if let Some(kind) = state.write_error.take() {
+                    return Err(io::Error::new(kind, "write failed"));
+                }
+                (state.write_delay, state.write_zero, state.write_limit)
+            };
+            /* 睡眠必须在锁外：读线程要能同时从同一份状态里取读结果 */
+            if !delay.is_zero() {
+                thread::sleep(delay);
             }
-            state.written.extend_from_slice(data);
-            Ok(data.len())
+            let mut state = self.state.lock().unwrap();
+            if zero {
+                return Ok(0);
+            }
+            let n = limit.map_or(data.len(), |l| l.min(data.len()));
+            state.written.extend_from_slice(&data[..n]);
+            Ok(n)
         }
 
         fn flush(&mut self) -> io::Result<()> {
+            self.state.lock().unwrap().flush_calls += 1;
             Ok(())
         }
     }
@@ -638,6 +708,10 @@ mod tests {
             reads: reads.into(),
             written: Vec::new(),
             write_error: None,
+            write_limit: None,
+            write_delay: Duration::ZERO,
+            write_zero: false,
+            flush_calls: 0,
             dropped: false,
         }))
     }
@@ -928,11 +1002,16 @@ mod tests {
         let (opener, _) = scripted_opener(move |_| Ok(Arc::clone(&mock)));
         let (mut backend, mut rx) = open_serial(opener, json!({ "port": "COM3" }));
 
+        /* close 返回前读线程已经发出 Exited(done 在 Exited 之后才断开)，所以这里不能再等，
+         * 只有立即 try_recv 就拿到，才说明读线程在 CLOSE_WAIT_MS 内真的停了 */
+        let started = Instant::now();
         backend.close().unwrap();
-        let event = timeout(Duration::from_secs(1), rx.recv())
-            .await
-            .expect("Exited did not arrive within 1 s");
-        assert_eq!(event, Some(BackendEvent::Exited(None)));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "close took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(rx.try_recv(), Ok(BackendEvent::Exited(None)));
         assert_channel_closed(&mut rx).await;
         assert!(probe.lock().unwrap().dropped, "close must release the port");
 
@@ -963,17 +1042,25 @@ mod tests {
         let (mut backend, mut rx) = open_serial(opener, json!({ "port": "COM3" }));
         assert!(matches!(next_event(&mut rx).await, BackendEvent::Disconnected(_)));
 
+        /* 等第一次重开失败(opener 被调用 2 次)，再多等 100 ms，确保读线程正处在下一轮重连等待中。
+         * 如果等待退化成一次 1 s 的睡眠，close 会在约 200 ms 超时返回，此时 Exited 还没发出，下面的 try_recv 会失败 */
+        timeout(LIMIT, async {
+            while calls.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reconnect attempt did not happen");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
         let started = Instant::now();
         backend.close().unwrap();
         assert!(
-            started.elapsed() < Duration::from_secs(1),
+            started.elapsed() < Duration::from_millis(500),
             "close took {:?}",
             started.elapsed()
         );
-        let event = timeout(Duration::from_secs(1), rx.recv())
-            .await
-            .expect("Exited did not arrive within 1 s");
-        assert_eq!(event, Some(BackendEvent::Exited(None)));
+        assert_eq!(rx.try_recv(), Ok(BackendEvent::Exited(None)));
         assert_channel_closed(&mut rx).await;
 
         let after_close = calls.load(Ordering::SeqCst);
@@ -1031,6 +1118,121 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(probe.lock().unwrap().written.len(), 20);
+    }
+
+    /* flush 在 Windows 上是 FlushFileBuffers(不受超时约束)、Unix 上是 tcdrain(阻塞到发完)，
+     * 流控卡住时会在端口锁内无限等待，所以 write 路径一次都不能调用它 */
+    #[test]
+    fn serial_write_without_flush() {
+        let mock = new_mock(vec![]);
+        let probe = Arc::clone(&mock);
+        let (opener, _) = scripted_opener(move |_| Ok(Arc::clone(&mock)));
+        let (tx, _rx) = channel(8);
+        let mut backend = SerialFactory::with_opener(opener)
+            .open(&json!({ "port": "COM3" }), tx)
+            .unwrap();
+
+        backend.write(b"hello").unwrap();
+        backend.write(b"").unwrap();
+        let state = probe.lock().unwrap();
+        assert_eq!(state.written, b"hello");
+        assert_eq!(state.flush_calls, 0, "write must not call flush");
+    }
+
+    /* 长数据慢速写入期间读线程不能停读：mock 每次只收 1 字节且每次耗时 20 ms，50 字节要约 1 s。
+     * 如果 write 持锁写完整个缓冲区，读线程的数据要等到 write 返回之后才会变成 Output */
+    #[tokio::test]
+    async fn serial_write_interleaves_with_reads() {
+        let mock = new_mock(vec![]);
+        {
+            let mut state = mock.lock().unwrap();
+            state.write_limit = Some(1);
+            state.write_delay = Duration::from_millis(20);
+        }
+        let probe = Arc::clone(&mock);
+        let (opener, _) = scripted_opener(move |_| Ok(Arc::clone(&mock)));
+        let (mut backend, mut rx) = open_serial(opener, json!({ "port": "COM3" }));
+
+        let write_done = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let write_done = Arc::clone(&write_done);
+            thread::spawn(move || {
+                let result = backend.write(&[b'w'; 50]);
+                write_done.store(true, Ordering::SeqCst);
+                (backend, result)
+            })
+        };
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        probe.lock().unwrap().reads.push_back(Ok(b"boot>".to_vec()));
+        assert_eq!(next_event(&mut rx).await, BackendEvent::Output(b"boot>".to_vec()));
+        assert!(
+            !write_done.load(Ordering::SeqCst),
+            "Output only arrived after the long write returned"
+        );
+
+        let (_backend, result) = writer.join().unwrap();
+        assert_eq!(result, Ok(()));
+        assert_eq!(probe.lock().unwrap().written.len(), 50);
+    }
+
+    /* write 连续 WRITE_STALL_MS 没有进展(Ok(0))时报错返回，但端口还在，不是断线；
+     * 对端放行后同一个会话可以继续写 */
+    #[tokio::test]
+    async fn serial_write_stall_is_not_disconnect() {
+        let mock = new_mock(vec![]);
+        mock.lock().unwrap().write_zero = true;
+        let probe = Arc::clone(&mock);
+        let (opener, calls) = scripted_opener(move |_| Ok(Arc::clone(&mock)));
+        let (mut backend, mut rx) = open_serial(opener, json!({ "port": "COM3" }));
+
+        let started = Instant::now();
+        let err = backend.write(b"abc").unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(&err, BackendError::Io(msg) if msg.contains("stalled")),
+            "{err:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(WRITE_STALL_MS),
+            "returned too early: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(5), "returned too late: {elapsed:?}");
+
+        assert_eq!(
+            rx.try_recv(),
+            Err(TryRecvError::Empty),
+            "a stalled write must not disconnect"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a stalled write must not reopen the port"
+        );
+
+        probe.lock().unwrap().write_zero = false;
+        backend.write(b"abc").unwrap();
+        assert_eq!(probe.lock().unwrap().written, b"abc");
+    }
+
+    /* 真正的写错误仍然是断线：write 返回 Io，随后恰好一个 Disconnected，重开失败期间没有别的事件 */
+    #[tokio::test]
+    async fn serial_write_error_still_disconnects() {
+        let first = new_mock(vec![]);
+        first.lock().unwrap().write_error = Some(ErrorKind::BrokenPipe);
+        let (opener, _) = scripted_opener(move |index| match index {
+            0 => Ok(Arc::clone(&first)),
+            _ => missing(),
+        });
+        let (mut backend, mut rx) = open_serial(opener, json!({ "port": "COM3" }));
+
+        assert!(matches!(backend.write(b"x"), Err(BackendError::Io(_))));
+        assert!(matches!(next_event(&mut rx).await, BackendEvent::Disconnected(_)));
+        assert!(
+            timeout(Duration::from_millis(1500), rx.recv()).await.is_err(),
+            "unexpected extra event after the single Disconnected"
+        );
+        assert_eq!(backend.write(b"y"), Err(BackendError::Io("disconnected".to_string())));
     }
 
     #[test]
