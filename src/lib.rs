@@ -14,4 +14,5 @@
 
 pub mod log;
 pub mod paths;
+pub mod session;
 pub mod text;
