@@ -13,14 +13,16 @@ sharecore 是本机上的一个 core 进程。AI 和人通过它共享终端（t
 core 启动后在运行时目录写发现文件 `<home>/run/core.json`：
 
 ```json
-{"port":51234,"pid":12345,"version":1}
+{"port":51234,"pid":12345,"version":"0.1.0"}
 ```
 
 | 字段 | 含义 |
 |:---|:---|
 | `port` | core 监听的 TCP 端口 |
 | `pid` | core 进程号；发现文件可能因 core 异常退出而残留，客户端可以检查该进程是否还在 |
-| `version` | 协议版本，当前为 1 |
+| `version` | core 的软件版本字符串，只用于排查。协议版本在握手时协商，见第 2 节 |
+
+core 先写 `core.json.tmp` 再改名为 `core.json`，读者不会读到写了一半的文件。core 正常退出（空闲退出、Ctrl-C）时删除 `core.json`。同一个 `<home>` 只能运行一个 core：core 在整个生命周期内持有 `<home>/run/core.lock` 的排他锁，第二个实例拿不到锁会报错 `already running` 并退出，不会改动 `core.json`。
 
 `<home>` 的取值：
 
@@ -36,14 +38,14 @@ ws://127.0.0.1:<port>/v1
 ```
 
 - 只监听 `127.0.0.1`，不接受其他网卡上的连接。
-- 路径 `/v1` 同时是协议版本，以后不兼容的改动会使用 `/v2`。
+- 路径 `/v1` 同时是协议版本，以后不兼容的改动会使用 `/v2`。其他路径在 HTTP 升级阶段返回 HTTP 404，连接不会建立。
 - 当前没有鉴权，安全边界是“只有本机进程能连接”。
 
 ### 1.3 Origin 规则
 
 浏览器发起的 WebSocket 连接一定带 `Origin` 头，而网页里的任意脚本都能连 `127.0.0.1`。为了防止恶意网页操作用户的终端，core 在握手阶段检查它：
 
-- 带 `Origin` 头且不在允许列表中：返回 HTTP 403，连接不会建立。
+- 带 `Origin` 头且不在允许列表中（按字符串精确比较）：返回 HTTP 403，连接不会建立。
 - 不带 `Origin` 头（命令行程序、桌面程序、VSCode 扩展的 Node 进程等非浏览器客户端）：允许。
 - 第一阶段允许列表为空，也就是说浏览器页面一律被拒绝。网页客户端需要等后续阶段加入允许列表，或者通过本机的非浏览器进程中转。
 
@@ -60,11 +62,11 @@ ws://127.0.0.1:<port>/v1
 | 字段 | 类型 | 说明 |
 |:---|:---|:---|
 | `type` | string | 固定为 `"hello"` |
-| `version` | u32 | 协议版本，必须为 `1`，否则返回 `bad_request`（`unsupported protocol version N`） |
+| `version` | u32 | 协议版本，必须为 `1`，否则返回 `bad_request`（`bad request: unsupported protocol version N`） |
 | `name` | string | 客户端名字，1 到 64 个字符。它出现在日志的输入来源里，如 `ai:claude` |
 | `role` | string | `"ai"` 或 `"human"`，用来在日志里区分 AI 和人的输入 |
 | `readonly` | bool | 可选，缺省为 `false`。为 `true` 时该连接不能改变会话，见第 8 节 |
-| `auth` | null | 可选。预留字段，只能是 `null` 或缺省；其他值返回 `bad_request`（`auth not supported`） |
+| `auth` | null | 可选。预留字段，只能是 `null` 或缺省；其他值返回 `bad_request`（`bad request: auth not supported`） |
 
 core 应答：
 
@@ -78,7 +80,13 @@ core 应答：
 | `conn_id` | 本连接的 id |
 | `server_pid` | core 进程号 |
 
-`hello` 校验失败时，core 返回一条 `type` 为 `error` 的消息（`id` 为 `null`，见第 3 节）后关闭连接。
+`hello` 校验失败时，core 返回一条 `type` 为 `error` 的消息（`id` 为 `null`，见第 3 节）后关闭连接。例如 `auth` 为 `{}` 时：
+
+```json
+{"id":null,"type":"error","code":"bad_request","message":"bad request: auth not supported"}
+```
+
+第一条文本消息不是合法的 `hello`（不是 JSON、缺字段、`type` 不是 `hello`），或者第一条消息是二进制帧，处理方式相同。连接建立后 10 秒内没有收到 `hello`，core 发送 `bad_request`（`bad request: hello timeout`）后关闭连接。
 
 ## 3. 消息关联
 
@@ -90,7 +98,9 @@ core 应答：
 | `error` | core 到客户端 | 对某个请求的失败应答，带 `id`、`code`、`message` |
 | `event` | core 到客户端 | 主动推送的事件，没有 `id` |
 
-请求是扁平的 JSON 对象：`id` 与 `type` 以及该请求的参数在同一层。`id` 由客户端分配（u64），同一连接内不要重复使用还没收到应答的 `id`。core 在应答里原样带回这个 `id`，客户端据此把应答和请求对上。可以同时发出多个请求，应答顺序不保证与请求顺序一致。
+请求是扁平的 JSON 对象：`id` 与 `type` 以及该请求的参数在同一层。`id` 由客户端分配（u64），同一连接内不要重复使用还没收到应答的 `id`。core 在应答里原样带回这个 `id`，客户端据此把应答和请求对上。请求里未知的多余字段会被忽略。
+
+可以不等应答连续发出多个请求。core 按到达顺序逐个处理同一连接上的请求，处理完一个才开始下一个，所以同一客户端连续发出的两个 `write` 一定按顺序进入设备，应答也按请求顺序发出。唯一的例外是 `wait`：它在后台等待，不阻塞之后的请求，它的应答可能晚于后发请求的应答。不同连接之间的请求没有顺序保证。
 
 成功应答：
 
@@ -106,11 +116,15 @@ core 应答：
 
 `code` 是稳定的机器可读错误码（见第 7 节），`message` 是英文说明，只用于展示和排查，不要解析它。
 
-请求本身无法解析时（不是 JSON、缺字段、`type` 未知），core 仍然回 `error`，`code` 为 `bad_request`。能从原文取出 `id` 时回显该 `id`，取不出来时 `id` 为 `null`：
+`message` 的取值见第 7 节；`bad_request` 类错误的 `message` 都以 `bad request: ` 开头，例如 `bad request: auth not supported`。
+
+请求本身无法解析时（不是 JSON、缺字段、`type` 未知），core 仍然回 `error`，`code` 为 `bad_request`，连接保持打开。能从原文取出 `id` 时回显该 `id`，取不出来时 `id` 为 `null`。这种情况下 `message` 是解析器给出的说明，没有 `bad request: ` 前缀：
 
 ```json
 {"id":null,"type":"error","code":"bad_request","message":"invalid json: expected value at line 1 column 1"}
 ```
+
+客户端发来的二进制帧同样回 `bad_request`，`id` 为 `null`，`message` 为 `bad request: binary messages are not accepted`。WebSocket 的 ping/pong 由 core 自动应答。
 
 事件（`type` 为 `event`）可以在任意时刻到达，包括在某个请求发出之后、应答到达之前。客户端不要假设“下一条消息就是我的应答”。
 
@@ -231,7 +245,10 @@ core 应答：
 | `session` | 会话 id |
 | `sub` | 本连接内分配的订阅 id。之后该会话的二进制帧都用它标识，见第 6 节 |
 
-应答之后，core 先发一个 snapshot 帧（终端）或 replay 帧（串口），再发 output 帧。
+应答之后，core 先发一个 snapshot 帧（终端）或 replay 帧（串口），再发 output 帧。快照为空时也会发这一帧（数据部分为空）。
+
+- 同一连接对同一会话再次 `subscribe`，会替换旧订阅：core 分配一个新的 `sub`，并重新发 snapshot/replay 帧，旧 `sub` 不再有新帧。旧 `sub` 已在途的帧仍可能到达，客户端应忽略未知或旧 `sub` 的帧。
+- 订阅已结束（`state` 为 `exited`）的会话仍返回 `ok`，但只会收到 snapshot/replay 帧，之后没有 output 帧。会话进程退出后很快会从列表中移除（见 `session_closed` 事件），此后 `subscribe` 返回 `not_found`。
 
 ### 4.5 unsubscribe
 
@@ -257,7 +274,7 @@ core 应答：
 {"id":6,"type":"ok","result":{}}
 ```
 
-应答之后，core 先发一个新的 snapshot 帧（终端）或 replay 帧（串口），再继续发 output 帧。
+应答之后，core 先发一个新的 snapshot 帧（终端）或 replay 帧（串口），再继续发 output 帧。当前没有被暂停，或本连接没有订阅该会话时，`continue` 什么也不做，仍回 `ok`，不会多发快照。
 
 ### 4.7 write
 
@@ -338,7 +355,7 @@ core 应答：
 | 请求字段 | 说明 |
 |:---|:---|
 | `since` | 起始偏移 |
-| `max` | 可选，最多返回的字节数；缺省时由 core 决定上限 |
+| `max` | 可选，最多返回的字节数。缺省为 1048576（1 MiB）；大于 4194304（4 MiB）时按 4 MiB 处理 |
 
 | 结果字段 | 说明 |
 |:---|:---|
@@ -407,13 +424,22 @@ core 应答：
 `format` 可选，缺省为 `"text"`。
 
 ```json
-{"id":14,"type":"ok","result":{"content":"[2026-11-30 09:00:00] $ ls\n","format":"text"}}
+{"id":14,"type":"ok","result":{"content":"# session 1 build terminal created by ai:claude\n[2026-11-30 09:00:00.123] ai:claude >> ls\n[2026-11-30 09:00:00.135] device << file.txt\n","format":"text"}}
 ```
 
 | `format` | `content` |
 |:---|:---|
-| `"text"` | 给人和 AI 阅读的文本，带时间戳，转义序列已去除 |
+| `"text"` | 给人和 AI 阅读的文本，转义序列已去除，格式见下 |
 | `"raw"` | 日志文件原样内容，即 JSON Lines 文本（每行一个 JSON 对象，数据用 base64 保存）。它本身是 JSON，所以一定是合法 UTF-8，可以直接放进字符串 |
+
+`text` 格式逐行如下（时间为 core 所在机器的本地时间）：
+
+- 第一行 `# session <id> <name> <kind> created by <creator>`。
+- 数据行 `[YYYY-MM-DD HH:MM:SS.mmm] <source> <arrow> <文本>`。`<source>` 是输入来源 `ai:<name>` / `human:<name>`，或者表示设备输出的 `device`；`<arrow>` 为 `>>`（写入会话的输入）或 `<<`（会话的输出）。同一来源连续的数据接在同一行，遇到换行或换了来源才另起一行。非法 UTF-8 字节写成 `\xNN`。
+- 事件行 `[YYYY-MM-DD HH:MM:SS.mmm] * <事件名> <JSON 详情>`，例如 resize、输入开关。
+- 日志里无法解析的行写成 `[?] * corrupt_line <行号>`。
+
+只能导出仍在列表中的会话，已关闭的会话返回 `not_found`；它的日志文件仍在 `log_path`，可以直接读取。
 
 ## 5. 事件
 
@@ -434,6 +460,7 @@ core 应答：
 | `resized` | `id`: u32，`cols`: u16，`rows`: u16 | 窗口大小改变 |
 | `command` | `id`: u32，`mark` | shell integration（OSC 133）标记，见下 |
 | `paused` | `session`: u32 | 只发给被暂停的那个连接，见下 |
+| `events_lagged` | `missed`: u64 | 该连接消费事件太慢，core 丢掉了 `missed` 条事件。客户端应重新 `list_sessions` 同步状态 |
 
 各事件的示例：
 
@@ -447,6 +474,7 @@ core 应答：
 {"type":"event","event":"command","id":1,"mark":{"command_finished":0}}
 {"type":"event","event":"command","id":1,"mark":"prompt_start"}
 {"type":"event","event":"paused","session":1}
+{"type":"event","event":"events_lagged","missed":12}
 ```
 
 注意 `paused` 的会话字段叫 `session`，其余事件叫 `id`；两者都是会话 id。
@@ -502,7 +530,15 @@ core 应答：
 
 **sub id 的含义。** 一个连接可以同时订阅多个会话，二进制帧里没有会话名，只带 `sub`。`sub` 由 `subscribe` 的结果给出，只在本连接内有意义，不同连接对同一会话拿到的 `sub` 可以不同。客户端自己维护一张 `sub` 到会话的表。
 
-**首帧规则。** 在 `subscribe` 的 `ok` 应答之后、以及在 `continue` 的 `ok` 应答之后，该 `sub` 收到的第一帧一定是 snapshot（终端会话）或 replay（串口会话），之后才是 output 帧。快照与之后的输出在 core 内部是衔接好的，不丢不重。
+**首帧规则。** 同一连接上的消息按以下顺序到达：
+
+1. `subscribe` 的 `ok` 应答；
+2. 该 `sub` 的 snapshot 帧（终端会话）或 replay 帧（串口会话）；
+3. 该 `sub` 的 output 帧。
+
+`ok` 应答之前不会有这个 `sub` 的任何帧。暂停后发 `continue`，该 `sub` 的下一帧一定是新的 snapshot/replay 帧，之后才是比它更新的 output 帧。快照与之后的输出在 core 内部是衔接好的，不丢不重。事件消息可以穿插在这些帧之间。
+
+**未知 sub。** 收到不认识的 `sub`（已 `unsubscribe`，或被重复 `subscribe` 替换掉的旧 `sub`）的帧，客户端应忽略。
 
 ## 7. 错误码
 
@@ -516,6 +552,19 @@ core 应答：
 | `unsupported` | 该会话不支持此操作 | 对串口发 `resize` 或 `screen` |
 | `io` | 底层 I/O 失败 | 打开端口、启动进程、写入失败 |
 | `bad_request` | 请求格式错误 | 不是 JSON、缺字段、`type` 未知、base64 非法、`hello` 校验失败 |
+
+`message` 是该错误的英文说明，各错误码对应的完整字符串（`<...>` 处为具体内容）：
+
+| `code` | `message` |
+|:---|:---|
+| `not_found` | `session not found` |
+| `readonly` | `client is readonly` |
+| `input_disabled` | `session input is disabled` |
+| `invalid_params` | `invalid params: <说明>`，如 `invalid params: unknown kind "ssh"` |
+| `busy` | `busy: <说明>`，如 `busy: opening` |
+| `unsupported` | `unsupported operation` |
+| `io` | `io error: <说明>` |
+| `bad_request` | `bad request: <说明>`，如 `bad request: auth not supported`；请求解析失败时例外，见第 3 节 |
 
 ## 8. 输入
 

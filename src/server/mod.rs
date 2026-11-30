@@ -1,0 +1,230 @@
+/* @file
+ * @note    Hangzhou Hikrobot Co., Ltd. All rights reserved.
+ * @brief   WebSocket 服务入口：单实例锁、发现文件、接受连接、空闲退出
+ *
+ * @author  Claude Code
+ * @date    2026/11/30
+ *
+ * @version
+ *  date        |version |author              |message
+ *  :----       |:----   |:----               |:------
+ *  2026/11/30  |V1.0.0  |Claude Code         |create
+ * @warning
+ */
+
+mod conn;
+pub mod discovery;
+pub mod forward;
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+
+use crate::backend::Registry;
+use crate::session::Manager;
+
+pub use conn::{HELLO_TIMEOUT_SECS, HISTORY_READ_DEFAULT, HISTORY_READ_MAX, OUTBOUND_CAP};
+
+/* 没有会话也没有连接持续这么久就退出；防止被自动拉起后无人使用一直挂着 */
+pub const IDLE_EXIT_SECS: u64 = 30;
+
+/* 服务启动参数 */
+#[derive(Debug, Clone)]
+pub struct ServerOptions {
+    /* core 的 home 目录；日志在 home/logs，发现文件与锁在 home/run。
+     * 服务代码只认这个字段，不读 SHARECORE_HOME，同一进程里才能并发运行多个不同 home 的服务(测试需要) */
+    pub home: PathBuf,
+    /* 监听端口，0 表示由系统分配 */
+    pub port: u16,
+    /* 允许的 Origin，按字符串精确匹配；第一阶段为空 */
+    pub allowed_origins: Vec<String>,
+    /* 是否启用空闲退出 */
+    pub idle_exit: bool,
+}
+
+/* 连接任务共享的状态 */
+pub(crate) struct Shared {
+    pub(crate) manager: Arc<Manager>,
+    pub(crate) allowed_origins: Vec<String>,
+}
+
+/* 发现文件守卫：任何正常退出路径(空闲、ctrl-c、绑定之后的错误)都删除 core.json，客户端不会连到已退出的 core */
+struct DiscoveryGuard {
+    run_dir: PathBuf,
+}
+
+impl Drop for DiscoveryGuard {
+    fn drop(&mut self) {
+        discovery::remove(&self.run_dir);
+    }
+}
+
+/* 连接计数守卫：连接任务结束(包括被 abort)时计数减一 */
+struct ConnGuard(watch::Sender<usize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
+fn ensure_dir(dir: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))
+}
+
+/**
+ * @brief  运行 core 服务，直到空闲退出或收到 ctrl-c
+ * @param[in] opts  启动参数
+ * @return 正常退出为 Ok；已有实例在运行时错误信息包含 "already running"，此时不会改动 core.json
+ */
+pub async fn run_server(opts: ServerOptions) -> anyhow::Result<()> {
+    let logs = opts.home.join("logs");
+    let run = opts.home.join("run");
+    ensure_dir(&logs)?;
+    ensure_dir(&run)?;
+    /* 锁在整个函数内持有；声明在发现文件守卫之前，退出时先删 core.json 再释放锁，
+     * 新实例拿到锁时旧的发现文件一定已经不在了 */
+    let lock = discovery::acquire_lock(&run)?;
+
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, opts.port)))
+        .await
+        .with_context(|| format!("bind 127.0.0.1:{}", opts.port))?;
+    let port = listener.local_addr()?.port();
+
+    let manager = Manager::new(Registry::with_builtin(), logs);
+    let guard = DiscoveryGuard { run_dir: run.clone() };
+    discovery::write(&run, &discovery::Discovery::current(port))?;
+
+    let shared = Arc::new(Shared {
+        manager: Arc::clone(&manager),
+        allowed_origins: opts.allowed_origins.clone(),
+    });
+    let (conns_tx, conns_rx) = watch::channel(0usize);
+    let idle = async {
+        if opts.idle_exit {
+            idle_wait(
+                manager.session_count_watch(),
+                conns_rx,
+                Duration::from_secs(IDLE_EXIT_SECS),
+            )
+            .await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::pin!(idle);
+
+    let mut tasks = JoinSet::new();
+    let result = loop {
+        /* 回收已结束的连接任务 */
+        while tasks.try_join_next().is_some() {}
+        tokio::select! {
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else {
+                    /* 文件句柄耗尽等临时错误不应让服务退出，稍等再接受 */
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                conns_tx.send_modify(|n| *n += 1);
+                let count = ConnGuard(conns_tx.clone());
+                let shared = Arc::clone(&shared);
+                tasks.spawn(async move {
+                    let _count = count;
+                    conn::handle_connection(stream, shared).await;
+                });
+            }
+            _ = &mut idle => break Ok(()),
+            signal = tokio::signal::ctrl_c() => break signal.context("wait for ctrl-c"),
+        }
+    };
+
+    /* 先停止接受，再断开所有连接(连接 Drop 时取消订阅)，最后关闭会话 */
+    drop(listener);
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    manager.shutdown();
+    drop(guard);
+    drop(lock);
+    result
+}
+
+/* 等到应该空闲退出的时刻。会话数只在插入或移除会话时发布，
+ * 所以观察到一次值为 0 的变化就说明会话数刚从大于 0 变为 0；
+ * 用变化而不是对比前后两次读到的值，是因为 watch 会合并快速的创建再关闭 */
+async fn idle_wait(mut sessions: watch::Receiver<usize>, mut conns: watch::Receiver<usize>, quiet_for: Duration) {
+    loop {
+        let idle = *sessions.borrow_and_update() == 0 && *conns.borrow_and_update() == 0;
+        let quiet = async {
+            if idle {
+                tokio::time::sleep(quiet_for).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = quiet => return,
+            changed = sessions.changed() => {
+                if changed.is_err() || *sessions.borrow_and_update() == 0 {
+                    return;
+                }
+            }
+            changed = conns.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /* tokio 未启用 test-util，无法暂停时钟；用短的空闲时长代替 30 秒 */
+    const QUIET: Duration = Duration::from_millis(300);
+
+    #[tokio::test]
+    async fn idle_exits_after_quiet_period() {
+        let (_s, srx) = watch::channel(0usize);
+        let (_c, crx) = watch::channel(0usize);
+        let start = tokio::time::Instant::now();
+        idle_wait(srx, crx, QUIET).await;
+        assert!(start.elapsed() >= QUIET);
+    }
+
+    #[tokio::test]
+    async fn idle_waits_while_connected() {
+        let (_s, srx) = watch::channel(0usize);
+        let (c, crx) = watch::channel(1usize);
+        let task = tokio::spawn(idle_wait(srx, crx, QUIET));
+        tokio::time::sleep(QUIET * 3).await;
+        assert!(!task.is_finished());
+        /* 最后一个连接断开后重新计时 */
+        c.send_replace(0);
+        let start = tokio::time::Instant::now();
+        task.await.unwrap();
+        assert!(start.elapsed() >= QUIET);
+    }
+
+    #[tokio::test]
+    async fn idle_exits_when_last_session_closes() {
+        let (s, srx) = watch::channel(0usize);
+        let (_c, crx) = watch::channel(1usize);
+        let task = tokio::spawn(idle_wait(srx, crx, Duration::from_secs(30)));
+        /* 让任务先读到初始值，与服务中 watch 在会话创建前就已订阅的情形一致 */
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        /* 创建与关闭紧挨着发生，watch 只保留最终值 0，也要能识别 */
+        s.send_replace(1);
+        s.send_replace(0);
+        let start = tokio::time::Instant::now();
+        task.await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+}
