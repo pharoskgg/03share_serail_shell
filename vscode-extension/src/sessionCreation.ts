@@ -14,6 +14,16 @@ interface ValuePick<T> extends vscode.QuickPickItem {
   value: T;
 }
 
+interface SerialDefaults {
+  port: string;
+  baudRate: number;
+  dataBits: number;
+  parity: string;
+  stopBits: number;
+  flow: string;
+  reconnect: boolean;
+}
+
 export async function createTerminalSession(
   client: CoreClient,
   workspaceFolder?: vscode.WorkspaceFolder,
@@ -32,32 +42,45 @@ export async function createTerminalSession(
 }
 
 export async function createSerialSession(client: CoreClient): Promise<CoreSession | undefined> {
+  const defaults = vscode.workspace.getConfiguration("sharecore.serialDefaults");
+  const configuredBaud = defaults.get<number>("baudRate", 115200);
+  const serialDefaults: SerialDefaults = {
+    port: defaults.get<string>("port", "").trim(),
+    baudRate: Number.isSafeInteger(configuredBaud) && configuredBaud > 0 ? configuredBaud : 115200,
+    dataBits: defaults.get<number>("dataBits", 8),
+    parity: defaults.get<string>("parity", "none"),
+    stopBits: defaults.get<number>("stopBits", 1),
+    flow: defaults.get<string>("flow", "none"),
+    reconnect: defaults.get<boolean>("reconnect", true),
+  };
   const result = await client.request<{ ports: SerialPortInfo[] }>({ type: "list_serial_ports" });
   if (result.ports.length === 0) {
-    await vscode.window.showWarningMessage("沒有找到可用的串口设备，请检查连接后再刷新。");
+    await vscode.window.showWarningMessage("没有找到可用的串口设备，请检查连接后再刷新。");
     return undefined;
   }
 
-  const selectedPort = await vscode.window.showQuickPick(
+  const defaultPort = result.ports.find((port) => port.name === serialDefaults.port);
+  const selectedPort = await chooseValue(
     result.ports.map((port) => ({
       label: port.name,
       description: port.description,
-      port,
+      value: port,
     })),
-    { placeHolder: "选择要打开的串口" },
+    defaultPort ? `选择要打开的串口（默认 ${defaultPort.name}）` : "选择要打开的串口",
+    defaultPort,
   );
   if (!selectedPort) {
     return undefined;
   }
 
-  const baud = await promptBaudRate();
+  const baud = await promptBaudRate(serialDefaults.baudRate);
   if (baud === undefined) {
     return undefined;
   }
   const dataBits = await chooseValue<number>(
     [5, 6, 7, 8].map((value) => ({ label: `${value} 位`, value })),
     "选择数据位",
-    8,
+    serialDefaults.dataBits,
   );
   if (dataBits === undefined) {
     return undefined;
@@ -69,7 +92,7 @@ export async function createSerialSession(client: CoreClient): Promise<CoreSessi
       { label: "偶校验", value: "even" },
     ],
     "选择校验位",
-    "none",
+    serialDefaults.parity,
   );
   if (parity === undefined) {
     return undefined;
@@ -77,7 +100,7 @@ export async function createSerialSession(client: CoreClient): Promise<CoreSessi
   const stopBits = await chooseValue<number>(
     [1, 2].map((value) => ({ label: `${value} 位`, value })),
     "选择停止位",
-    1,
+    serialDefaults.stopBits,
   );
   if (stopBits === undefined) {
     return undefined;
@@ -89,7 +112,7 @@ export async function createSerialSession(client: CoreClient): Promise<CoreSessi
       { label: "硬件流控（RTS/CTS）", value: "hardware" },
     ],
     "选择流控方式",
-    "none",
+    serialDefaults.flow,
   );
   if (flow === undefined) {
     return undefined;
@@ -100,7 +123,7 @@ export async function createSerialSession(client: CoreClient): Promise<CoreSessi
       { label: "不自动重连", value: false },
     ],
     "选择串口断开后的处理方式",
-    true,
+    serialDefaults.reconnect,
   );
   if (reconnect === undefined) {
     return undefined;
@@ -112,7 +135,7 @@ export async function createSerialSession(client: CoreClient): Promise<CoreSessi
   }
 
   const params = {
-    port: selectedPort.port.name,
+    port: selectedPort.name,
     baud,
     data_bits: dataBits,
     parity,
@@ -151,10 +174,10 @@ async function promptSessionName(placeHolder: string): Promise<string | null> {
   return name === undefined ? null : name.trim();
 }
 
-async function promptBaudRate(): Promise<number | undefined> {
+async function promptBaudRate(defaultBaud: number): Promise<number | undefined> {
   const value = await vscode.window.showInputBox({
     prompt: "输入串口波特率",
-    value: "115200",
+    value: String(defaultBaud),
     ignoreFocusOut: true,
     validateInput: (input) => {
       if (!/^\d+$/.test(input)) {
@@ -175,13 +198,13 @@ async function promptBaudRate(): Promise<number | undefined> {
 async function chooseValue<T>(
   values: readonly ValuePick<T>[],
   placeHolder: string,
-  defaultValue: T,
+  defaultValue: T | undefined,
 ): Promise<T | undefined> {
   const picker = vscode.window.createQuickPick<ValuePick<T>>();
   picker.items = values;
   picker.placeholder = placeHolder;
   picker.ignoreFocusOut = true;
-  picker.activeItems = values.filter((item) => item.value === defaultValue);
+  picker.activeItems = defaultValue === undefined ? [] : values.filter((item) => item.value === defaultValue);
 
   return new Promise<T | undefined>((resolve) => {
     let completed = false;

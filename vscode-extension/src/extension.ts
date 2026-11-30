@@ -136,6 +136,13 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   });
 
+  const configureSerialDefaultsCommand = vscode.commands.registerCommand(
+    "sharecore.configureSerialDefaults",
+    async () => {
+      await vscode.commands.executeCommand("workbench.action.openSettings", "sharecore.serialDefaults");
+    },
+  );
+
   const connectClaudeCommand = vscode.commands.registerCommand("sharecore.connectClaude", async () => {
     const folder = await pickWorkspaceFolder();
     if (!folder) {
@@ -207,6 +214,7 @@ export function activate(context: vscode.ExtensionContext): void {
     openTerminalCommand,
     createTerminalCommand,
     createSerialCommand,
+    configureSerialDefaultsCommand,
     connectClaudeCommand,
     disconnectClaudeCommand,
     closeCommand,

@@ -21,6 +21,7 @@
     "onCommand:sharecore.closeSession",
     "onCommand:sharecore.createTerminal",
     "onCommand:sharecore.createSerial",
+    "onCommand:sharecore.configureSerialDefaults",
     "onCommand:sharecore.connectClaude",
     "onCommand:sharecore.disconnectClaude"
   ],
@@ -41,6 +42,10 @@
       {
         "command": "sharecore.createSerial",
         "title": "ShareCore: 新建串口会话"
+      },
+      {
+        "command": "sharecore.configureSerialDefaults",
+        "title": "ShareCore: 配置串口默认参数"
       },
       {
         "command": "sharecore.connectClaude",
@@ -109,6 +114,54 @@
           "type": "string",
           "default": "claude",
           "description": "Claude Code CLI 命令或可执行文件路径。"
+        },
+        "sharecore.serialDefaults.port": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "新建串口会话时默认选中的端口；当前不可用时仍可选择其他端口。"
+        },
+        "sharecore.serialDefaults.baudRate": {
+          "type": "integer",
+          "default": 115200,
+          "minimum": 1,
+          "maximum": 4294967295,
+          "scope": "application",
+          "description": "新建串口会话时默认使用的波特率。"
+        },
+        "sharecore.serialDefaults.dataBits": {
+          "type": "integer",
+          "default": 8,
+          "enum": [5, 6, 7, 8],
+          "scope": "application",
+          "description": "新建串口会话时默认使用的数据位。"
+        },
+        "sharecore.serialDefaults.parity": {
+          "type": "string",
+          "default": "none",
+          "enum": ["none", "odd", "even"],
+          "scope": "application",
+          "description": "新建串口会话时默认使用的校验方式。"
+        },
+        "sharecore.serialDefaults.stopBits": {
+          "type": "integer",
+          "default": 1,
+          "enum": [1, 2],
+          "scope": "application",
+          "description": "新建串口会话时默认使用的停止位。"
+        },
+        "sharecore.serialDefaults.flow": {
+          "type": "string",
+          "default": "none",
+          "enum": ["none", "software", "hardware"],
+          "scope": "application",
+          "description": "新建串口会话时默认使用的流控方式。"
+        },
+        "sharecore.serialDefaults.reconnect": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "串口断开后是否默认自动重连。"
         },
         "sharecore.home": {
           "type": "string",
