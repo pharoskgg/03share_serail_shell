@@ -322,6 +322,7 @@ impl BackendFactory for SerialFactory {
             shared,
             done_rx: Some(done_rx),
             closed: false,
+            write_chunk_progress: 0,
         }))
     }
 }
@@ -483,6 +484,8 @@ pub struct SerialBackend {
     shared: Arc<Shared>,
     done_rx: Option<std_mpsc::Receiver<()>>,
     closed: bool,
+    /* 跨多次 write 调用累计已发送字节，避免短输入分段绕过节流 */
+    write_chunk_progress: usize,
 }
 
 impl SessionBackend for SerialBackend {
@@ -498,8 +501,8 @@ impl SessionBackend for SerialBackend {
         let mut offset = 0;
         let mut last_progress = Instant::now();
         while offset < data.len() {
-            let chunk_end = ((offset / WRITE_CHUNK_BYTES) + 1) * WRITE_CHUNK_BYTES;
-            let chunk_end = chunk_end.min(data.len());
+            let chunk_end = (offset + WRITE_CHUNK_BYTES - self.write_chunk_progress).min(data.len());
+            let mut progressed = 0;
             /* 每轮只在一次 port.write 期间持锁，读线程可以在两轮之间插进来 */
             let no_progress = {
                 shared.writers_waiting.fetch_add(1, Ordering::AcqRel);
@@ -512,6 +515,7 @@ impl SessionBackend for SerialBackend {
                 match port.write(&data[offset..chunk_end]) {
                     Ok(n) if n > 0 => {
                         offset += n;
+                        progressed = n;
                         last_progress = Instant::now();
                         false
                     }
@@ -539,9 +543,13 @@ impl SessionBackend for SerialBackend {
                     return Err(BackendError::Io("write stalled".to_string()));
                 }
                 thread::sleep(Duration::from_millis(WRITE_RETRY_PAUSE_MS));
-            } else if offset > 0 && offset % WRITE_CHUNK_BYTES == 0 {
-                /* 完整发送 6 字节后在锁外等待，让设备有时间处理接收缓冲 */
-                thread::sleep(Duration::from_millis(WRITE_CHUNK_DELAY_MS));
+            } else if progressed > 0 {
+                self.write_chunk_progress += progressed;
+                if self.write_chunk_progress == WRITE_CHUNK_BYTES {
+                    self.write_chunk_progress = 0;
+                    /* 累计发送 6 字节后在锁外等待，让设备有时间处理接收缓冲 */
+                    thread::sleep(Duration::from_millis(WRITE_CHUNK_DELAY_MS));
+                }
             }
             yield_to_readers(shared);
         }
