@@ -18,13 +18,16 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
 use chrono::{Local, TimeZone};
+use serde::{Deserialize, Serialize};
 
 use super::{Direction, LogLine};
 use crate::text::TextView;
 
-/* 导出格式：Text 给人和 AI 阅读，Raw 保留日志文件原样用于备份或二次处理 */
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/* 导出格式：Text 给人和 AI 阅读，Raw 保留日志文件原样用于备份或二次处理；协议里默认 text */
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ExportFormat {
+    #[default]
     Text,
     Raw,
 }

@@ -64,7 +64,7 @@ pub enum LogLine {
 }
 
 /* Vec<u8> 与 base64 字符串互转的 serde 适配 */
-mod base64_bytes {
+pub(crate) mod base64_bytes {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
     use serde::{Deserialize, Deserializer, Serializer};

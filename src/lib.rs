@@ -16,5 +16,6 @@ pub mod backend;
 pub mod log;
 pub mod paths;
 pub mod permission;
+pub mod protocol;
 pub mod session;
 pub mod text;
