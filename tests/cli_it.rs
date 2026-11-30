@@ -253,6 +253,54 @@ fn export_closed_session_by_path() {
     assert!(!home.core_json().exists());
 }
 
+/* 调用方用管道捕获输出(脚本、$(...)、AI 工具)时，自动拉起的 core 不能持有管道写端，否则读端要等 core 退出才有 EOF */
+#[test]
+fn piped_output_returns_promptly() {
+    use std::io::Read;
+
+    let home = TestHome::new();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sharecore"))
+        .args(["new", "terminal", "--name", "p", "--program", SHELL])
+        .env("SHARECORE_HOME", home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+    });
+
+    let start = Instant::now();
+    let limit = Duration::from_secs(10);
+    let Ok(buf) = rx.recv_timeout(limit) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("stdout pipe did not reach EOF within {limit:?}: the core holds the pipe");
+    };
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > limit {
+            let _ = child.kill();
+            panic!("cli did not exit within {limit:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = String::from_utf8_lossy(&buf).into_owned();
+    assert!(output.contains(" p"), "{output}");
+
+    home.ok(&["kill", "p"]);
+    assert!(home.wait_core_gone());
+}
+
 #[test]
 fn ports_and_logs_do_not_start_core() {
     let home = TestHome::new();

@@ -48,9 +48,51 @@ const EVENT_CAPACITY: usize = 1024;
 /* close 等待 Close 帧发出的上限 */
 const CLOSE_WAIT_MS: u64 = 1000;
 
-/* Windows 子进程创建标志：CREATE_NO_WINDOW | DETACHED_PROCESS，core 不弹窗，也不随控制台关闭而结束 */
+/* Windows 子进程创建标志：CREATE_NO_WINDOW | DETACHED_PROCESS。
+ * DETACHED_PROCESS 让 core 没有控制台，因此不随调用方的控制台关闭而结束，也不会弹窗；
+ * 两者同时设置时 CREATE_NO_WINDOW 会被忽略，保留它只是为了意图明确 */
 #[cfg(windows)]
 const CORE_CREATION_FLAGS: u32 = 0x0800_0000 | 0x0000_0008;
+
+/* Windows 句柄继承控制；std 的 CreateProcess 固定以 bInheritHandles=TRUE 创建子进程 */
+#[cfg(windows)]
+mod win_handles {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    /* HANDLE_FLAG_INHERIT */
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    /* INVALID_HANDLE_VALUE 即 -1 */
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    /* kernel32 已由 std 通过 GNU 导入库链接，这里只声明函数，不需要 raw-dylib */
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetHandleInformation(h: *mut c_void, mask: u32, flags: u32) -> i32;
+    }
+
+    fn clear_inherit(handle: *mut c_void) {
+        if handle.is_null() || handle as isize == INVALID_HANDLE_VALUE {
+            return;
+        }
+        /* SAFETY: 句柄来自 std 的标准流，在进程存活期间有效；SetHandleInformation 只修改该句柄的
+         * 继承标志，不会释放或移动句柄，传入无效句柄时只是返回 0。失败不影响正确性，忽略返回值 */
+        unsafe {
+            SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
+
+    /**
+     * @brief  取消本进程 stdin、stdout、stderr 的可继承标志
+     * @note   不取消的话，被拉起的 core 会继承管道写端，`sharecore ls | cat` 这类调用要等 core 退出才收到 EOF；
+     *         CLI 自己从不需要把标准流交给子进程，所以事后也不恢复
+     */
+    pub fn clear_std_inherit() {
+        clear_inherit(std::io::stdin().as_raw_handle());
+        clear_inherit(std::io::stdout().as_raw_handle());
+        clear_inherit(std::io::stderr().as_raw_handle());
+    }
+}
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type FrameItem = (u32, u8, Vec<u8>);
@@ -178,10 +220,13 @@ impl CoreClient {
         loop {
             tokio::time::sleep(Duration::from_millis(AUTOSTART_POLL_MS)).await;
             if let Some(found) = discovery::read(&run_dir) {
-                match Self::try_connect(found.port, &hello).await {
-                    Ok(client) => return Ok(client),
-                    Err(Attempt::Rejected(e)) => return Err(e),
-                    Err(Attempt::Down(e)) => last_error = Some(e),
+                /* 最后一次尝试也受总时限约束，否则连接加握手最多还会多等 7 s */
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match timeout(remaining, Self::try_connect(found.port, &hello)).await {
+                    Ok(Ok(client)) => return Ok(client),
+                    Ok(Err(Attempt::Rejected(e))) => return Err(e),
+                    Ok(Err(Attempt::Down(e))) => last_error = Some(e),
+                    Err(_) => last_error = Some(anyhow!("connect to core timed out")),
                 }
             }
             if Instant::now() >= deadline {
@@ -417,8 +462,10 @@ fn spawn_core(home: &Path) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        win_handles::clear_std_inherit();
         command.creation_flags(CORE_CREATION_FLAGS);
     }
+    /* Unix 不需要处理句柄继承：Stdio::null 会替换 fd 0 到 2，std 打开的其余 fd 都带 CLOEXEC */
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
