@@ -4,7 +4,7 @@ sharecore 让 AI 和人同时接入同一个本机终端或串口会话。AI 通
 
 ## VS Code 插件
 
-仓库中的 `vscode-extension/` 提供 VS Code 桌面插件，包含本机平台对应的 ShareCore release core。插件可以查看、Attach 和关闭已有 ShareCore 会话，创建终端或串口会话，并将 ShareCore MCP 注册到当前 Claude Code 项目。
+仓库中的 `vscode-extension/` 提供 VS Code 桌面插件，包含本机平台对应的 ShareCore release core。插件可以查看、Attach 和关闭已有 ShareCore 会话，创建终端或串口会话，并将 ShareCore MCP 一次接入 Claude Code 或 Codex 的用户级配置。
 
 运行 Windows x64 本地打包命令后，可从仓库根目录的 `artifacts/` 目录安装 VSIX。其他平台的 VSIX 可在 GitHub Actions 的“打包 VS Code 插件”工作流运行结果中下载。项目只生成 VSIX 工件，不发布到 Marketplace。安装、使用和故障排查见 [`vscode-extension/README.md`](vscode-extension/README.md)。
 
@@ -43,23 +43,13 @@ Windows 的可执行文件位于 `target\release\sharecore.exe`，Linux 和 macO
 
 用 `sharecore attach demo` 接入后，先按 `Ctrl+]`，再按 `d` 即可脱离，会话继续运行。要结束会话，请执行 `sharecore kill demo`。
 
-## 接入 Claude Code
+## 接入 Claude Code 或 Codex
 
-在 Claude Code 项目根目录的 `.mcp.json` 中添加 `sharecore`，将 `command` 换成实际的可执行文件绝对路径。启动 Claude Code 后可在 `/mcp` 查看连接状态。首次使用项目级服务时，按 Claude Code 的提示审查并批准配置。[Claude Code MCP 文档](https://code.claude.com/docs/zh-CN/mcp)
+在 VS Code 命令面板中执行“ShareCore: 连接 AI 客户端 MCP”，选择 Claude Code 或 Codex。插件只接入所选客户端一次，并写入用户级配置；本机其他项目可以直接使用，不必逐项目设置。首次使用时仍需按客户端提示完成信任或审批。
 
-```json
-{
-  "mcpServers": {
-    "sharecore": {
-      "type": "stdio",
-      "command": "C:\\tools\\sharecore\\sharecore.exe",
-      "args": ["mcp", "--name", "claude"]
-    }
-  }
-}
-```
+Claude Code 项目 Local 或 Project 作用域中的同名 `sharecore` 配置优先于 User 配置；插件不会自动修改其他项目的配置。Codex CLI 与 Codex IDE 共用用户级 MCP 配置。执行“ShareCore: 断开 AI 客户端 MCP”并选择客户端，可移除对应客户端的用户级条目。[Claude Code MCP 文档](https://code.claude.com/docs/zh-CN/mcp) · [Codex MCP 文档](https://developers.openai.com/codex/mcp)
 
-让 Claude 用 `open_session` 创建名为 `demo` 的终端。在另一个窗口运行 `sharecore attach demo --name operator`，然后让 Claude 用 `write` 发送 `echo ai_ready`，并设置 `enter: true`。Claude 可以用 `read` 的 `wait` 参数等待输出，人工也可以在接入的终端里输入命令。运行 `sharecore export demo -o demo.txt` 即可核对双方的输入来源。
+让 Agent 使用 `open_session` 创建名为 `demo` 的终端或串口会话。通过 MCP `write` 向串口发送 `text` 时，默认会在末尾追加回车 `\r`；终端文本默认不追加。`enter: true` 显式追加回车，`enter: false` 关闭自动追加；`data_base64` 默认保持原始字节。串口后端跨多次写入累计每发送 6 字节暂停 10 毫秒，给接收速度较慢的设备留出处理时间。运行 `sharecore attach demo --name operator` 可在 VS Code 外查看和输入，`sharecore export demo -o demo.txt` 可核对双方的输入来源。
 
 `read` 每次返回新增输出，支持等待静默、正则匹配或命令结束。命令结束需要 shell 提供 OSC 133 标记，未检测到标记时服务会改为等待静默。另有 `list_sessions`、`close_session`、`screen`、`set_input`、`list_serial_ports` 和 `export_log` 等工具。
 
@@ -67,7 +57,7 @@ Windows 的可执行文件位于 `target\release\sharecore.exe`，Linux 和 macO
 
 会话日志位于 `<数据目录>/logs`，核心服务的发现文件和锁位于 `<数据目录>/run`。Windows 默认数据目录为 `%LOCALAPPDATA%\sharecore`，Linux 为 `${XDG_DATA_HOME:-$HOME/.local/share}/sharecore`，macOS 为 `~/Library/Application Support/sharecore`。
 
-可以通过 `SHARECORE_HOME` 指定数据目录。MCP 服务和命令行使用同一个数据目录时，才能看到彼此的会话。若在 `.mcp.json` 中通过 `env` 设置了 `SHARECORE_HOME`，运行命令行时也需设置相同值。
+可以通过 `SHARECORE_HOME` 指定数据目录。VS Code 插件提供应用级设置 `sharecore.home`，并将相同路径传给内置 core 和所选 AI 客户端的 MCP 子进程，使它们看到同一批会话。
 
 文本导出会标出 `ai:claude`、`human:operator` 等输入来源。会话关闭后可以从 `sharecore logs` 找到原始 `.jsonl` 文件，再用 `sharecore export <文件路径>` 导出。
 
