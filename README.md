@@ -2,6 +2,20 @@
 
 sharecore 让 AI 和人同时接入同一个本机终端或串口会话。AI 通过 MCP 创建会话、写入命令和读取输出，人可以用命令行实时查看、输入和导出日志。
 
+## VS Code 插件
+
+仓库中的 `vscode-extension/` 提供 VS Code 桌面插件，包含本机平台对应的 ShareCore release core。插件可以查看、Attach 和关闭已有 ShareCore 会话，创建终端或串口会话，并将 ShareCore MCP 注册到当前 Claude Code 项目。
+
+运行 Windows x64 本地打包命令后，可从仓库根目录的 `artifacts/` 目录安装 VSIX。其他平台的 VSIX 可在 GitHub Actions 的“打包 VS Code 插件”工作流运行结果中下载。项目只生成 VSIX 工件，不发布到 Marketplace。安装、使用和故障排查见 [`vscode-extension/README.md`](vscode-extension/README.md)。
+
+在 Windows x64 上本地打包前，先执行 `cd vscode-extension && npm ci`，再回到仓库根目录运行：
+
+```sh
+node scripts/package-vsix.mjs --target win32-x64
+```
+
+脚本构建 release core、编译插件，并生成 `artifacts/sharecore-vscode-win32-x64-<版本>.vsix`。四个平台目标参数和构建要求见插件说明。
+
 ## 构建
 
 使用稳定版 Rust 工具链及目标平台对应的链接器。在项目根目录运行以下命令。

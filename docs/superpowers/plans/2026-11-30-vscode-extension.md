@@ -246,12 +246,12 @@
 - 修改：根目录 `README.md`
 - 可选修改：`CHANGELOG.md`（若扩展清单要求）
 
-- [ ] **步骤 1：** 编写中文插件说明：安装 VSIX、刷新/创建会话、attach/detach/关闭的区别、串口参数、Claude MCP 接入、首次审批和重连、二进制或端口错误排查。
-- [ ] **步骤 2：** 根 README 增加插件目录、Windows x64 本地打包命令，以及其他平台 artifact 的获取方式；说明不发布 Marketplace。
-- [ ] **步骤 3：** 从新开发者角度检查文档命令与脚本参数一致，并确认文档没有把“detach”描述为关闭会话。
-- [ ] **步骤 4：** 最终运行 `npm run compile` 与 `node scripts/package-vsix.mjs --target win32-x64`；预期得到可安装 VSIX。
-- [ ] **步骤 5：** 核对最终 `git status`，确认只提交源代码、锁文件、设计/计划和 workflow；构建产物留作本地交付或 CI 工件。
-- [ ] **步骤 6：** 提交中文文档和最终调整，提交说明：`docs: 补充 VS Code 插件使用说明`。
+- [x] **步骤 1：** 编写中文插件说明：安装 VSIX、刷新/创建会话、attach/detach/关闭的区别、串口参数、Claude MCP 接入、首次审批和重连、二进制或端口错误排查。
+- [x] **步骤 2：** 根 README 增加插件目录、Windows x64 本地打包命令，以及其他平台 artifact 的获取方式；说明不发布 Marketplace。
+- [x] **步骤 3：** 从新开发者角度检查文档命令与脚本参数一致，并确认文档没有把“detach”描述为关闭会话。
+- [x] **步骤 4：** 最终运行 `npm run compile` 与 `node scripts/package-vsix.mjs --target win32-x64`；生成可安装 VSIX。
+- [x] **步骤 5：** 核对最终 `git status`，确认只提交源代码、锁文件、设计/计划和 workflow；构建产物留作本地交付或 CI 工件。
+- [x] **步骤 6：** 提交中文文档和最终调整，提交说明：`docs: 补充 VS Code 插件使用说明`。
 
 ---
 
