@@ -234,6 +234,43 @@ async fn idle_exit_after_last_close() {
     tokio::time::sleep(Duration::from_millis(500)).await;
 }
 
+/* 关闭最后一个会话会立刻触发空闲退出；close_session 的 ok 应答必须先于连接关闭送达 */
+#[tokio::test]
+async fn close_last_session_reply_arrives_before_exit() {
+    let home = tempfile::tempdir().unwrap();
+    let (port, mut server) = start_server(home.path(), true).await;
+    let mut a = timeout(LIMIT, Client::connect(port, "a", "ai"))
+        .await
+        .expect("test timed out");
+    timeout(LIMIT, a.ok(create_terminal("t")))
+        .await
+        .expect("test timed out");
+
+    let reply = timeout(LIMIT, a.request(json!({"type": "close_session", "session": "t"})))
+        .await
+        .expect("test timed out");
+    assert_eq!(reply["type"], "ok", "{reply}");
+
+    let done = timeout(Duration::from_secs(3), &mut server).await;
+    let result = done.expect("run_server did not exit within 3 s").expect("join");
+    assert!(result.is_ok(), "{result:?}");
+    assert!(!home.path().join("run").join("core.json").exists());
+    /* 应答之后是正常的关闭，而不是连接被直接掐断 */
+    let end = timeout(Duration::from_secs(2), async {
+        loop {
+            match a.ws.next().await {
+                Some(Ok(Message::Close(_))) | None => return true,
+                Some(Err(_)) => return false,
+                Some(Ok(_)) => continue,
+            }
+        }
+    })
+    .await
+    .expect("connection did not end");
+    assert!(end, "connection was dropped without a close frame");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
 #[tokio::test]
 async fn second_instance_fails_lock() {
     let home = tempfile::tempdir().unwrap();

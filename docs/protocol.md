@@ -22,7 +22,7 @@ core 启动后在运行时目录写发现文件 `<home>/run/core.json`：
 | `pid` | core 进程号；发现文件可能因 core 异常退出而残留，客户端可以检查该进程是否还在 |
 | `version` | core 的软件版本字符串，只用于排查。协议版本在握手时协商，见第 2 节 |
 
-core 先写 `core.json.tmp` 再改名为 `core.json`，读者不会读到写了一半的文件。core 正常退出（空闲退出、Ctrl-C）时删除 `core.json`。同一个 `<home>` 只能运行一个 core：core 在整个生命周期内持有 `<home>/run/core.lock` 的排他锁，第二个实例拿不到锁会报错 `already running` 并退出，不会改动 `core.json`。
+core 先写 `core.json.tmp` 再改名为 `core.json`，读者不会读到写了一半的文件。core 正常退出（空闲退出、Ctrl-C）时删除 `core.json`。同一个 `<home>` 只能运行一个 core：core 在整个生命周期内持有 `<home>/run/core.lock` 的排他锁，第二个实例拿不到锁会报错 `already running` 并退出，不会改动 `core.json`。core 退出时会先送达各连接上已经排队的应答，再关闭连接：例如关闭最后一个会话触发空闲退出时，那条 `close_session` 的 `ok` 应答一定先于关闭帧到达客户端。
 
 `<home>` 的取值：
 

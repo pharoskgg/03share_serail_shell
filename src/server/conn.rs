@@ -21,7 +21,7 @@ use std::time::Duration;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::Value;
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -145,8 +145,14 @@ pub async fn handle_connection(stream: TcpStream, shared: Arc<Shared>) {
     let (sink, mut incoming) = ws.split();
     let (out, out_rx) = mpsc::channel(OUTBOUND_CAP);
     let mut writer = TaskGuard(tokio::spawn(write_loop(sink, out_rx)));
+    let mut shutdown = shared.shutdown.subscribe();
 
-    let hello = match timeout(Duration::from_secs(HELLO_TIMEOUT_SECS), read_hello(&mut incoming)).await {
+    /* 还没握手完成的连接没有排队的应答可送，收到退出信号直接结束，不让它拖住 core 退出 */
+    let hello = tokio::select! {
+        result = timeout(Duration::from_secs(HELLO_TIMEOUT_SECS), read_hello(&mut incoming)) => result,
+        _ = wait_shutdown(&mut shutdown) => return,
+    };
+    let hello = match hello {
         Ok(Some(Ok(hello))) => hello,
         Ok(None) => return,
         Ok(Some(Err(e))) => return reject_hello(&out, &mut writer, &e).await,
@@ -183,10 +189,16 @@ pub async fn handle_connection(stream: TcpStream, shared: Arc<Shared>) {
         events: Some(events),
     };
 
+    let mut draining = false;
     loop {
         /* 回收已结束的 wait 任务，长连接上 JoinSet 才不会无限增长 */
         while conn.waits.try_join_next().is_some() {}
         tokio::select! {
+            /* select 的分支体在被选中后一定跑完，所以收到退出信号时正在处理的请求会先把应答入队 */
+            _ = wait_shutdown(&mut shutdown) => {
+                draining = true;
+                break;
+            }
             msg = incoming.next() => match msg {
                 Some(Ok(Message::Text(text))) => {
                     if !conn.on_text(&text).await {
@@ -207,6 +219,15 @@ pub async fn handle_connection(stream: TcpStream, shared: Arc<Shared>) {
             _ = &mut writer.0 => break,
         }
     }
+    if draining {
+        conn.drain(&mut writer).await;
+    }
+}
+
+/* 等到服务发出退出信号；信号已经发出时立即返回。
+ * 取值的 Ref 在语句末尾就丢弃，不跨越 await，future 才能保持 Send */
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|stop| *stop).await;
 }
 
 /* hello 失败：发错误、发关闭，再给写任务一点时间把它们写出去 */
@@ -283,6 +304,20 @@ async fn event_loop(mut events: broadcast::Receiver<crate::session::CoreEvent>, 
 }
 
 impl Conn {
+    /* 服务退出时的收尾：先停掉订阅转发、wait 和事件推送，它们的输出不需要再送达，
+     * 这样队列里只剩已经入队的内容；然后在队尾放 Close，写任务按序写完所有已排队的消息才发关闭帧。
+     * 客户端不读数据时写任务会卡住，由服务端的 SHUTDOWN_DRAIN_MS 超时中止兜底 */
+    async fn drain(&mut self, writer: &mut TaskGuard) {
+        for state in self.subs.values() {
+            state.task.abort();
+        }
+        self.waits.abort_all();
+        self.events.take();
+        if self.out.send(Outbound::Close).await.is_ok() {
+            let _ = (&mut writer.0).await;
+        }
+    }
+
     async fn push_text(&self, text: String) -> bool {
         self.out.send(Outbound::Text(text)).await.is_ok()
     }

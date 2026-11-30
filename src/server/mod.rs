@@ -33,9 +33,8 @@ pub use conn::{HELLO_TIMEOUT_SECS, HISTORY_READ_DEFAULT, HISTORY_READ_MAX, OUTBO
 
 /* 没有会话也没有连接持续这么久就退出；防止被自动拉起后无人使用一直挂着 */
 pub const IDLE_EXIT_SECS: u64 = 30;
-/* 关闭最后一个会话会立刻触发空闲退出，而发起关闭的那条连接还没把 ok 应答写出去；
- * 退出前留一点时间让应答发出，否则客户端的 kill 会因为 "connection closed" 报错 */
-pub const IDLE_EXIT_FLUSH_MS: u64 = 300;
+/* 退出时等待各连接排空出站队列的时限；超时后强行中止，避免一个不读数据的客户端拖住 core 退出 */
+pub const SHUTDOWN_DRAIN_MS: u64 = 2000;
 
 /* 服务启动参数 */
 #[derive(Debug, Clone)]
@@ -55,6 +54,10 @@ pub struct ServerOptions {
 pub(crate) struct Shared {
     pub(crate) manager: Arc<Manager>,
     pub(crate) allowed_origins: Vec<String>,
+    /* 退出信号：置为 true 后各连接停止读取新请求，把已排队的应答写完再关闭。
+     * 关闭最后一个会话会立刻触发空闲退出，而此时那条 close_session 的 ok 应答才刚入队，
+     * 直接中止连接会让客户端收不到应答，所以退出必须先让连接自己收尾 */
+    pub(crate) shutdown: watch::Sender<bool>,
 }
 
 /* 发现文件守卫：任何正常退出路径(空闲、ctrl-c、绑定之后的错误)都删除 core.json，客户端不会连到已退出的 core */
@@ -107,6 +110,7 @@ pub async fn run_server(opts: ServerOptions) -> anyhow::Result<()> {
     let shared = Arc::new(Shared {
         manager: Arc::clone(&manager),
         allowed_origins: opts.allowed_origins.clone(),
+        shutdown: watch::channel(false).0,
     });
     let (conns_tx, conns_rx) = watch::channel(0usize);
     let idle = async {
@@ -142,18 +146,23 @@ pub async fn run_server(opts: ServerOptions) -> anyhow::Result<()> {
                     conn::handle_connection(stream, shared).await;
                 });
             }
-            _ = &mut idle => {
-                tokio::time::sleep(Duration::from_millis(IDLE_EXIT_FLUSH_MS)).await;
-                break Ok(());
-            }
+            _ = &mut idle => break Ok(()),
             signal = tokio::signal::ctrl_c() => break signal.context("wait for ctrl-c"),
         }
     };
 
-    /* 先停止接受，再断开所有连接(连接 Drop 时取消订阅)，最后关闭会话 */
+    /* 空闲退出与 ctrl-c 共用同一套收尾：先停止接受，通知连接排空已排队的应答并自行关闭，
+     * 限时等待后仍未结束的才中止(连接 Drop 时取消订阅)，最后关闭会话 */
     drop(listener);
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
+    shared.shutdown.send_replace(true);
+    let drained = tokio::time::timeout(Duration::from_millis(SHUTDOWN_DRAIN_MS), async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
     manager.shutdown();
     drop(guard);
     drop(lock);
