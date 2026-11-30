@@ -13,6 +13,8 @@
  */
 
 pub mod backend;
+pub mod cli;
+pub mod client;
 pub mod log;
 pub mod paths;
 pub mod permission;

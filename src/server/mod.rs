@@ -33,6 +33,9 @@ pub use conn::{HELLO_TIMEOUT_SECS, HISTORY_READ_DEFAULT, HISTORY_READ_MAX, OUTBO
 
 /* 没有会话也没有连接持续这么久就退出；防止被自动拉起后无人使用一直挂着 */
 pub const IDLE_EXIT_SECS: u64 = 30;
+/* 关闭最后一个会话会立刻触发空闲退出，而发起关闭的那条连接还没把 ok 应答写出去；
+ * 退出前留一点时间让应答发出，否则客户端的 kill 会因为 "connection closed" 报错 */
+pub const IDLE_EXIT_FLUSH_MS: u64 = 300;
 
 /* 服务启动参数 */
 #[derive(Debug, Clone)]
@@ -139,7 +142,10 @@ pub async fn run_server(opts: ServerOptions) -> anyhow::Result<()> {
                     conn::handle_connection(stream, shared).await;
                 });
             }
-            _ = &mut idle => break Ok(()),
+            _ = &mut idle => {
+                tokio::time::sleep(Duration::from_millis(IDLE_EXIT_FLUSH_MS)).await;
+                break Ok(());
+            }
             signal = tokio::signal::ctrl_c() => break signal.context("wait for ctrl-c"),
         }
     };
