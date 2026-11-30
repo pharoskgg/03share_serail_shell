@@ -22,8 +22,8 @@
     "onCommand:sharecore.createTerminal",
     "onCommand:sharecore.createSerial",
     "onCommand:sharecore.configureSerialDefaults",
-    "onCommand:sharecore.connectClaude",
-    "onCommand:sharecore.disconnectClaude"
+    "onCommand:sharecore.connectMcp",
+    "onCommand:sharecore.disconnectMcp"
   ],
   "contributes": {
     "commands": [
@@ -48,12 +48,12 @@
         "title": "ShareCore: 配置串口默认参数"
       },
       {
-        "command": "sharecore.connectClaude",
-        "title": "ShareCore: 连接 Claude Code MCP"
+        "command": "sharecore.connectMcp",
+        "title": "ShareCore: 连接 AI 客户端 MCP"
       },
       {
-        "command": "sharecore.disconnectClaude",
-        "title": "ShareCore: 断开 Claude Code MCP"
+        "command": "sharecore.disconnectMcp",
+        "title": "ShareCore: 断开 AI 客户端 MCP"
       },
       {
         "command": "sharecore.closeSession",
@@ -113,7 +113,14 @@
         "sharecore.claudePath": {
           "type": "string",
           "default": "claude",
+          "scope": "application",
           "description": "Claude Code CLI 命令或可执行文件路径。"
+        },
+        "sharecore.codexPath": {
+          "type": "string",
+          "default": "codex",
+          "scope": "application",
+          "description": "Codex CLI 命令或可执行文件路径。"
         },
         "sharecore.serialDefaults.port": {
           "type": "string",
@@ -166,6 +173,7 @@
         "sharecore.home": {
           "type": "string",
           "default": "",
+          "scope": "application",
           "description": "ShareCore 数据目录；留空时继承 SHARECORE_HOME 或使用系统默认目录。"
         }
       }

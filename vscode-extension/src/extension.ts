@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { CoreClient } from "./coreClient";
 import { connectClaudeMcp, disconnectClaudeMcp } from "./claudeMcp";
+import { connectCodexMcp, disconnectCodexMcp } from "./codexMcp";
 import { pickSession, sessionFromArgument, SessionTreeProvider } from "./sessionProvider";
 import { createSerialSession, createTerminalSession, sessionCreationError } from "./sessionCreation";
 import { SharedSessionTerminal } from "./sessionTerminal";
@@ -8,16 +9,15 @@ import { SharedSessionTerminal } from "./sessionTerminal";
 let sharedClient: CoreClient | undefined;
 const terminalPtys = new Set<SharedSessionTerminal>();
 
-async function pickWorkspaceFolder(): Promise<vscode.WorkspaceFolder | undefined> {
-  const folders = vscode.workspace.workspaceFolders;
-  if (!folders || folders.length === 0) {
-    await vscode.window.showErrorMessage("请先打开一个工作区文件夹，再管理 Claude Code MCP。");
-    return undefined;
-  }
-  if (folders.length === 1) {
-    return folders[0];
-  }
-  return vscode.window.showWorkspaceFolderPick({ placeHolder: "选择要配置 ShareCore MCP 的项目" });
+async function pickMcpClient(placeHolder: string): Promise<"claude" | "codex" | undefined> {
+  const selected = await vscode.window.showQuickPick(
+    [
+      { label: "Claude Code", description: "当前用户级配置，可在各项目中使用", value: "claude" as const },
+      { label: "Codex", description: "当前用户级配置，Codex CLI 与 IDE 共用", value: "codex" as const },
+    ],
+    { placeHolder, ignoreFocusOut: true },
+  );
+  return selected?.value;
 }
 
 function errorText(error: unknown): string {
@@ -143,31 +143,39 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   );
 
-  const connectClaudeCommand = vscode.commands.registerCommand("sharecore.connectClaude", async () => {
-    const folder = await pickWorkspaceFolder();
-    if (!folder) {
+  const connectMcpCommand = vscode.commands.registerCommand("sharecore.connectMcp", async () => {
+    const selected = await pickMcpClient("选择要接入 ShareCore MCP 的 AI 客户端");
+    if (!selected) {
       return;
     }
     try {
-      await connectClaudeMcp(context, folder);
+      if (selected === "claude") {
+        await connectClaudeMcp(context);
+      } else {
+        await connectCodexMcp(context);
+      }
     } catch (error) {
       const message = errorText(error);
-      output.appendLine(`连接 Claude Code MCP 失败：${message}`);
-      await vscode.window.showErrorMessage(`连接 Claude Code MCP 失败：${message}`);
+      output.appendLine(`连接 ${selected === "claude" ? "Claude Code" : "Codex"} MCP 失败：${message}`);
+      await vscode.window.showErrorMessage(`连接 ${selected === "claude" ? "Claude Code" : "Codex"} MCP 失败：${message}`);
     }
   });
 
-  const disconnectClaudeCommand = vscode.commands.registerCommand("sharecore.disconnectClaude", async () => {
-    const folder = await pickWorkspaceFolder();
-    if (!folder) {
+  const disconnectMcpCommand = vscode.commands.registerCommand("sharecore.disconnectMcp", async () => {
+    const selected = await pickMcpClient("选择要断开的 AI 客户端");
+    if (!selected) {
       return;
     }
     try {
-      await disconnectClaudeMcp(folder);
+      if (selected === "claude") {
+        await disconnectClaudeMcp();
+      } else {
+        await disconnectCodexMcp();
+      }
     } catch (error) {
       const message = errorText(error);
-      output.appendLine(`断开 Claude Code MCP 失败：${message}`);
-      await vscode.window.showErrorMessage(`断开 Claude Code MCP 失败：${message}`);
+      output.appendLine(`断开 ${selected === "claude" ? "Claude Code" : "Codex"} MCP 失败：${message}`);
+      await vscode.window.showErrorMessage(`断开 ${selected === "claude" ? "Claude Code" : "Codex"} MCP 失败：${message}`);
     }
   });
 
@@ -215,8 +223,8 @@ export function activate(context: vscode.ExtensionContext): void {
     createTerminalCommand,
     createSerialCommand,
     configureSerialDefaultsCommand,
-    connectClaudeCommand,
-    disconnectClaudeCommand,
+    connectMcpCommand,
+    disconnectMcpCommand,
     closeCommand,
   );
 }

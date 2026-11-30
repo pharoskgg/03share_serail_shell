@@ -1,4 +1,4 @@
-/* 通过 Claude Code CLI 管理当前项目 Local 作用域的 ShareCore MCP。 */
+/* 通过 Claude Code CLI 管理当前用户 User 作用域的 ShareCore MCP。 */
 
 import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
@@ -21,9 +21,8 @@ interface CommandResult {
   stderr: string;
 }
 
-interface LocalMcpEntry {
+interface UserMcpEntry {
   value: Record<string, unknown>;
-  projectKey: string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -35,21 +34,16 @@ function getClaudeConfigPath(env: NodeJS.ProcessEnv): string {
   return path.join(configDirectory ? path.resolve(configDirectory) : os.homedir(), ".claude.json");
 }
 
-function getClaudeEnvironment(workspaceFolder: vscode.WorkspaceFolder): NodeJS.ProcessEnv {
+function getClaudeEnvironment(): NodeJS.ProcessEnv {
   const env = { ...process.env };
   const configDirectory = env.CLAUDE_CONFIG_DIR?.trim();
   if (configDirectory && !path.isAbsolute(configDirectory)) {
-    env.CLAUDE_CONFIG_DIR = path.resolve(workspaceFolder.uri.fsPath, configDirectory);
+    env.CLAUDE_CONFIG_DIR = path.resolve(os.homedir(), configDirectory);
   }
   return env;
 }
 
-function normalizeProjectPath(value: string): string {
-  const normalized = path.normalize(path.resolve(value));
-  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
-}
-
-async function readLocalEntry(projectPath: string, env: NodeJS.ProcessEnv): Promise<LocalMcpEntry | undefined> {
+async function readUserEntry(env: NodeJS.ProcessEnv): Promise<UserMcpEntry | undefined> {
   const configPath = getClaudeConfigPath(env);
   let contents: string;
   try {
@@ -69,26 +63,11 @@ async function readLocalEntry(projectPath: string, env: NodeJS.ProcessEnv): Prom
     const detail = error instanceof Error ? error.message : String(error);
     throw new Error(`Claude Code 配置 ${configPath} 不是有效 JSON：${detail}`);
   }
-  if (!isRecord(config) || !isRecord(config.projects)) {
+  if (!isRecord(config) || !isRecord(config.mcpServers)) {
     return undefined;
   }
-
-  const wantedPaths = new Set([normalizeProjectPath(projectPath)]);
-  try {
-    wantedPaths.add(normalizeProjectPath(await fs.realpath(projectPath)));
-  } catch {
-    /* 工作区路径可能由 VS Code 虚拟文件系统提供，保留原始绝对路径匹配。 */
-  }
-  const projectKey = Object.keys(config.projects).find((key) => wantedPaths.has(normalizeProjectPath(key)));
-  if (!projectKey) {
-    return undefined;
-  }
-  const project = config.projects[projectKey];
-  if (!isRecord(project) || !isRecord(project.mcpServers)) {
-    return undefined;
-  }
-  const entry = project.mcpServers[SERVER_NAME];
-  return isRecord(entry) ? { value: entry, projectKey } : undefined;
+  const entry = config.mcpServers[SERVER_NAME];
+  return isRecord(entry) ? { value: entry } : undefined;
 }
 
 function samePath(left: string, right: string): boolean {
@@ -257,12 +236,12 @@ function errorMessage(error: unknown): string {
 async function runClaude(
   cliPath: string,
   args: string[],
-  workspaceFolder: vscode.WorkspaceFolder,
+  cwd: string,
   env: NodeJS.ProcessEnv,
 ): Promise<CommandResult> {
-  const executable = await resolveClaudeExecutable(cliPath, workspaceFolder.uri.fsPath, env);
+  const executable = await resolveClaudeExecutable(cliPath, cwd, env);
   try {
-    return await spawnCaptured(executable, args, workspaceFolder.uri.fsPath, env);
+    return await spawnCaptured(executable, args, cwd, env);
   } catch (error) {
     throw new Error(
       `无法启动 Claude Code CLI“${cliPath}”：${errorMessage(error)}。请检查 CLI 安装和 sharecore.claudePath。`,
@@ -271,7 +250,7 @@ async function runClaude(
 }
 
 function addArguments(executablePath: string, sharecoreHome: string | undefined): string[] {
-  const args = ["mcp", "add", "--scope", "local", SERVER_NAME];
+  const args = ["mcp", "add", "--scope", "user", SERVER_NAME];
   if (sharecoreHome) {
     args.push("--env", `SHARECORE_HOME=${sharecoreHome}`);
   }
@@ -282,7 +261,7 @@ function addArguments(executablePath: string, sharecoreHome: string | undefined)
 async function createRollbackFile(context: vscode.ExtensionContext, entry: Record<string, unknown>): Promise<string> {
   const directory = path.join(context.globalStorageUri.fsPath, "mcp-rollback");
   await fs.mkdir(directory, { recursive: true });
-  const filePath = path.join(directory, `sharecore-local-${Date.now()}-${randomUUID()}.json`);
+  const filePath = path.join(directory, `sharecore-user-${Date.now()}-${randomUUID()}.json`);
   await fs.writeFile(filePath, JSON.stringify(entry, null, 2), { encoding: "utf8", mode: 0o600 });
   return filePath;
 }
@@ -291,34 +270,34 @@ async function addServer(
   cliPath: string,
   executablePath: string,
   sharecoreHome: string | undefined,
-  workspaceFolder: vscode.WorkspaceFolder,
+  cwd: string,
   env: NodeJS.ProcessEnv,
 ): Promise<CommandResult> {
-  return runClaude(cliPath, addArguments(executablePath, sharecoreHome), workspaceFolder, env);
+  return runClaude(cliPath, addArguments(executablePath, sharecoreHome), cwd, env);
 }
 
-async function restoreLocalEntry(
+async function restoreUserEntry(
   cliPath: string,
   oldEntry: Record<string, unknown>,
   executablePath: string,
   sharecoreHome: string | undefined,
-  workspaceFolder: vscode.WorkspaceFolder,
+  cwd: string,
   env: NodeJS.ProcessEnv,
 ): Promise<string | undefined> {
   try {
-    const current = await readLocalEntry(workspaceFolder.uri.fsPath, env);
+    const current = await readUserEntry(env);
     if (current && isDeepStrictEqual(current.value, oldEntry)) {
       return undefined;
     }
 
     if (current) {
       if (!isSameConfiguration(current.value, executablePath, sharecoreHome)) {
-        return "当前项目的 sharecore 配置已被其他操作修改，为避免覆盖新配置，自动恢复已停止。";
+        return "用户级 sharecore 配置已被其他操作修改，为避免覆盖新配置，自动恢复已停止。";
       }
       const removed = await runClaude(
         cliPath,
-        ["mcp", "remove", SERVER_NAME, "--scope", "local"],
-        workspaceFolder,
+        ["mcp", "remove", SERVER_NAME, "--scope", "user"],
+        cwd,
         env,
       );
       if (removed.code !== 0) {
@@ -328,19 +307,18 @@ async function restoreLocalEntry(
 
     const restored = await runClaude(
       cliPath,
-      ["mcp", "add-json", "--scope", "local", SERVER_NAME, JSON.stringify(oldEntry)],
-      workspaceFolder,
+      ["mcp", "add-json", "--scope", "user", SERVER_NAME, JSON.stringify(oldEntry)],
+      cwd,
       env,
     );
-    if (restored.code === 0) {
-      return undefined;
+    if (restored.code !== 0) {
+      return commandFailure("恢复旧配置", restored).message;
     }
 
-    const afterRestore = await readLocalEntry(workspaceFolder.uri.fsPath, env);
-    if (afterRestore && isDeepStrictEqual(afterRestore.value, oldEntry)) {
-      return undefined;
-    }
-    return commandFailure("恢复旧配置", restored).message;
+    const afterRestore = await readUserEntry(env);
+    return afterRestore && isDeepStrictEqual(afterRestore.value, oldEntry)
+      ? undefined
+      : "Claude Code CLI 写入后旧配置未能完整恢复。";
   } catch (error) {
     return errorMessage(error);
   }
@@ -348,7 +326,6 @@ async function restoreLocalEntry(
 
 export async function connectClaudeMcp(
   context: vscode.ExtensionContext,
-  workspaceFolder: vscode.WorkspaceFolder,
 ): Promise<void> {
   const settings = vscode.workspace.getConfiguration("sharecore");
   const cliPath = settings.get<string>("claudePath", "claude").trim() || "claude";
@@ -359,40 +336,44 @@ export async function connectClaudeMcp(
     : inheritedHome
       ? path.resolve(inheritedHome)
       : undefined;
-  const env = getClaudeEnvironment(workspaceFolder);
+  const env = getClaudeEnvironment();
+  const cwd = os.homedir();
   const executablePath = await ensureBundledCore(context, getRuntimeTarget());
-  const existing = await readLocalEntry(workspaceFolder.uri.fsPath, env);
+  const existing = await readUserEntry(env);
 
   if (existing && isSameConfiguration(existing.value, executablePath, sharecoreHome)) {
     await vscode.window.showInformationMessage(
-      "当前项目已配置正确的 ShareCore MCP。若 Claude 当前会话还未显示工具，请在 Claude 中重新连接或重启会话。",
+      "当前用户已配置正确的 ShareCore MCP。其他项目可直接使用；若 Claude 当前会话还未显示工具，请重新连接或重启会话。",
     );
     return;
   }
 
   if (existing) {
     const detail = [
-      `项目：${existing.projectKey}`,
       `原命令：${typeof existing.value.command === "string" ? existing.value.command : "未知"}`,
-      "替换仅影响此项目 Local 作用域中的 sharecore 条目。",
+      "替换仅影响当前用户 User 作用域中的 sharecore 条目。项目 Local 或 Project 作用域的同名配置仍可能优先。",
     ].join("\n");
     const choice = await vscode.window.showWarningMessage(
-      "当前项目已存在不同配置的 sharecore MCP。是否替换为 VSIX 内置版本？",
+      "当前用户已存在不同配置的 sharecore MCP。是否替换为 VSIX 内置版本？",
       { modal: true, detail },
-      "替换当前项目配置",
+      "替换用户级配置",
     );
-    if (choice !== "替换当前项目配置") {
+    if (choice !== "替换用户级配置") {
       return;
     }
   }
 
   if (!existing) {
-    const result = await addServer(cliPath, executablePath, sharecoreHome, workspaceFolder, env);
+    const result = await addServer(cliPath, executablePath, sharecoreHome, cwd, env);
     if (result.code !== 0) {
       throw commandFailure("注册 Claude Code MCP", result);
     }
+    const added = await readUserEntry(env);
+    if (!added || !isSameConfiguration(added.value, executablePath, sharecoreHome)) {
+      throw new Error("Claude Code CLI 返回成功，但用户级配置中没有找到匹配的 ShareCore MCP。请检查 Claude Code 用户配置。");
+    }
     await vscode.window.showInformationMessage(
-      "已将 ShareCore MCP 注册到当前项目 Local 作用域。首次使用仍需 Claude Code 按其流程审查/批准；可能需要重新连接或重启 Claude 会话。",
+      "已将 ShareCore MCP 注册到当前用户 User 作用域，可在其他项目中使用。首次使用仍需 Claude Code 按其流程审查/批准；同名项目 Local 或 Project 配置可能优先，可能需要重新连接或重启会话。",
     );
     return;
   }
@@ -403,23 +384,23 @@ export async function connectClaudeMcp(
   try {
     removed = await runClaude(
       cliPath,
-      ["mcp", "remove", SERVER_NAME, "--scope", "local"],
-      workspaceFolder,
+      ["mcp", "remove", SERVER_NAME, "--scope", "user"],
+      cwd,
       env,
     );
     if (removed.code !== 0) {
-      removeError = commandFailure("移除旧的项目 Local MCP 配置", removed).message;
+      removeError = commandFailure("移除旧的用户级 MCP 配置", removed).message;
     }
   } catch (error) {
     removeError = errorMessage(error);
   }
   if (removeError) {
-    const restoreError = await restoreLocalEntry(
+    const restoreError = await restoreUserEntry(
       cliPath,
       existing.value,
       executablePath,
       sharecoreHome,
-      workspaceFolder,
+      cwd,
       env,
     );
     if (restoreError) {
@@ -434,7 +415,7 @@ export async function connectClaudeMcp(
   let added: CommandResult | undefined;
   let addError: string | undefined;
   try {
-    added = await addServer(cliPath, executablePath, sharecoreHome, workspaceFolder, env);
+    added = await addServer(cliPath, executablePath, sharecoreHome, cwd, env);
     if (added.code !== 0) {
       addError = commandFailure("替换 ShareCore MCP", added).message;
     }
@@ -442,19 +423,29 @@ export async function connectClaudeMcp(
     addError = errorMessage(error);
   }
   if (!addError) {
+    try {
+      const addedEntry = await readUserEntry(env);
+      if (!addedEntry || !isSameConfiguration(addedEntry.value, executablePath, sharecoreHome)) {
+        addError = "Claude Code CLI 返回成功，但用户级配置中没有找到匹配的 ShareCore MCP。";
+      }
+    } catch (error) {
+      addError = errorMessage(error);
+    }
+  }
+  if (!addError) {
     await fs.rm(rollbackPath, { force: true }).catch(() => undefined);
     await vscode.window.showInformationMessage(
-      "已替换为 VSIX 内置 ShareCore MCP，并写入当前项目 Local 配置。Claude 可能需要重新连接或重启会话。",
+      "已替换为 VSIX 内置 ShareCore MCP，并写入当前用户 User 配置。Claude 可能需要重新连接或重启会话。",
     );
     return;
   }
 
-  const restoreError = await restoreLocalEntry(
+  const restoreError = await restoreUserEntry(
     cliPath,
     existing.value,
     executablePath,
     sharecoreHome,
-    workspaceFolder,
+    cwd,
     env,
   );
   if (!restoreError) {
@@ -466,29 +457,30 @@ export async function connectClaudeMcp(
     `${addError}\n` +
       `自动恢复旧配置也失败：${restoreError}\n` +
       `旧配置备份保存在：${rollbackPath}。可在修复 Claude Code CLI 后运行 ` +
-      `claude mcp add-json --scope local sharecore "<备份文件内容>" 恢复。`,
+      `claude mcp add-json --scope user sharecore "<备份文件内容>" 恢复。`,
   );
 }
 
-export async function disconnectClaudeMcp(workspaceFolder: vscode.WorkspaceFolder): Promise<void> {
+export async function disconnectClaudeMcp(): Promise<void> {
   const cliPath = vscode.workspace.getConfiguration("sharecore").get<string>("claudePath", "claude").trim() || "claude";
-  const env = getClaudeEnvironment(workspaceFolder);
-  const existing = await readLocalEntry(workspaceFolder.uri.fsPath, env);
+  const env = getClaudeEnvironment();
+  const cwd = os.homedir();
+  const existing = await readUserEntry(env);
   if (!existing) {
-    await vscode.window.showInformationMessage("当前项目 Local 作用域没有 sharecore MCP 配置。");
+    await vscode.window.showInformationMessage("当前用户 User 作用域没有 sharecore MCP 配置。");
     return;
   }
 
   const result = await runClaude(
     cliPath,
-    ["mcp", "remove", SERVER_NAME, "--scope", "local"],
-    workspaceFolder,
+    ["mcp", "remove", SERVER_NAME, "--scope", "user"],
+    cwd,
     env,
   );
   if (result.code !== 0) {
-    throw commandFailure("断开当前项目 ShareCore MCP", result);
+    throw commandFailure("断开用户级 ShareCore MCP", result);
   }
   await vscode.window.showInformationMessage(
-    "已移除当前项目 Local 作用域中的 ShareCore MCP。其他项目和 User 作用域配置未修改；Claude 当前会话可能需要重连。",
+    "已移除当前用户 User 作用域中的 ShareCore MCP。项目 Local 或 Project 作用域配置未修改；Claude 当前会话可能需要重连。",
   );
 }
