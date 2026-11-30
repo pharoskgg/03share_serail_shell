@@ -76,12 +76,12 @@
 - 产出：`npm run compile` 执行 TypeScript 编译，入口产物为 `dist/extension.js`。
 - 产出：扩展命令前缀固定为 `sharecore.*`，视图 id 固定为 `sharecore.sessions`。
 
-- [ ] **步骤 1：** 建立扩展清单，声明 `main`、`engines.vscode`、桌面 Node 扩展种类、命令/视图占位和中文显示名称。
-- [ ] **步骤 2：** 加入 `typescript`、`@types/node`、`@types/vscode`、`ws`、`@types/ws` 与 `@vscode/vsce`，锁定依赖生成 `package-lock.json`。
-- [ ] **步骤 3：** 配置 CommonJS 输出到 `dist/`，加入最小入口并注册一个可见命令。
-- [ ] **步骤 4：** 运行 `npm run compile`；预期生成 `dist/extension.js` 且退出码为 0。
-- [ ] **步骤 5：** 更新 `.gitignore`，排除 `node_modules/`、`dist/`、`bin/`、打包暂存目录与 `*.vsix`。
-- [ ] **步骤 6：** 提交骨架，提交说明：`feat: 建立 VS Code 扩展骨架`。
+- [x] **步骤 1：** 建立扩展清单，声明 `main`、`engines.vscode`、桌面 Node 扩展种类、命令/视图占位和中文显示名称。
+- [x] **步骤 2：** 加入 `typescript`、`@types/node`、`@types/vscode`、`ws`、`@types/ws` 与 `@vscode/vsce`，锁定依赖生成 `package-lock.json`。
+- [x] **步骤 3：** 配置 CommonJS 输出到 `dist/`，加入最小入口并注册一个可见命令。
+- [x] **步骤 4：** 运行 `npm run compile`；预期生成 `dist/extension.js` 且退出码为 0。
+- [x] **步骤 5：** 更新 `.gitignore`，排除 `node_modules/`、`dist/`、`bin/`、打包暂存目录与 `*.vsix`。
+- [x] **步骤 6：** 提交骨架，提交说明：`feat: 建立 VS Code 扩展骨架`。
 
 ### Task 2：实现 core 运行时与 WebSocket v1 客户端
 
@@ -102,15 +102,15 @@
 - `CoreClient.subscribe(session: string): Promise<number>`、`unsubscribe(session: string): Promise<void>`、`write(session: string, data: Uint8Array): Promise<void>`、`resize(session: string, cols: number, rows: number): Promise<void>`。
 - 事件/帧使用 VS Code `EventEmitter<CoreEvent>` 和 `EventEmitter<CoreFrame>` 对外发布；`dispose(): Promise<void>` 关闭连接并结束事件源。
 
-- [ ] **步骤 1：** 在 `protocol.ts` 定义握手、请求、应答、错误、事件、帧类型和常量。帧解析使用 4 字节大端 `sub`、1 字节 `type`，其余为原始 payload；`write` 的数据字段按协议 base64 编码。
-- [ ] **步骤 2：** 在 `runtime.ts` 依据 `process.platform`/`process.arch` 解析 `bin/<target>/sharecore[.exe]`，复制到全局存储的稳定路径；POSIX 设置执行权限。复制失败或二进制缺失时给出目标路径和错误详情。
-- [ ] **步骤 3：** 实现 home 路径优先级：扩展设置 `sharecore.home`、环境变量 `SHARECORE_HOME`、平台默认目录。读取 `<home>/run/core.json` 并校验端口。
-- [ ] **步骤 4：** 实现连接和自启动：先尝试发现文件；不能连接时启动内置 `sharecore server`，每 100 ms 轮询，最多等待 5 秒；遇到并发启动或 `already running` 后继续尝试连已有实例。
-- [ ] **步骤 5：** 使用 `ws` 建立不带 `Origin` 的 Node WebSocket，发送 `hello`（版本 1、人类角色、只读 false、名称取 `sharecore.clientName`，缺省 `vscode`），收到 `welcome` 后才允许发请求。
-- [ ] **步骤 6：** 实现 pending id 映射、事件广播、二进制帧解析、错误处理、关闭和重连入口；无效或过期发现文件不能使客户端卡住。
-- [ ] **步骤 7：** 从扩展激活生命周期创建/释放 `CoreClient`，把连接错误写入 `ShareCore` OutputChannel 并通知用户。
-- [ ] **步骤 8：** 运行 `npm run compile`；预期客户端模块与入口编译成功。
-- [ ] **步骤 9：** 提交 core 客户端与运行时，提交说明：`feat: 增加 sharecore WebSocket 客户端`。
+- [x] **步骤 1：** 在 `protocol.ts` 定义握手、请求、应答、错误、事件、帧类型和常量。帧解析使用 4 字节大端 `sub`、1 字节 `type`，其余为原始 payload；`write` 的数据字段按协议 base64 编码。
+- [x] **步骤 2：** 在 `runtime.ts` 依据 `process.platform`/`process.arch` 解析 `bin/<target>/sharecore[.exe]`，复制到全局存储的稳定路径；POSIX 设置执行权限。复制失败或二进制缺失时给出目标路径和错误详情。
+- [x] **步骤 3：** 实现 home 路径优先级：扩展设置 `sharecore.home`、环境变量 `SHARECORE_HOME`、平台默认目录。读取 `<home>/run/core.json` 并校验端口。
+- [x] **步骤 4：** 实现连接和自启动：先尝试发现文件；不能连接时启动内置 `sharecore server`，每 100 ms 轮询，最多等待 5 秒；遇到并发启动或 `already running` 后继续尝试连已有实例。
+- [x] **步骤 5：** 使用 `ws` 建立不带 `Origin` 的 Node WebSocket，发送 `hello`（版本 1、人类角色、只读 false、名称取 `sharecore.clientName`，缺省 `vscode`），收到 `welcome` 后才允许发请求。
+- [x] **步骤 6：** 实现 pending id 映射、事件广播、二进制帧解析、错误处理、关闭和重连入口；无效或过期发现文件不能使客户端卡住。
+- [x] **步骤 7：** 从扩展激活生命周期创建/释放 `CoreClient`，把连接错误写入 `ShareCore` OutputChannel 并通知用户。
+- [x] **步骤 8：** 运行 `npm run compile`；预期客户端模块与入口编译成功。
+- [x] **步骤 9：** 提交 core 客户端与运行时，提交说明：`feat: 增加 sharecore WebSocket 客户端`。
 
 ### Task 3：增加会话视图与列表/关闭命令
 
