@@ -32,6 +32,8 @@ const INPUT_DISABLED_NOTICE: &[u8] = b"\r\n[sharecore: input disabled]\r\n";
 const CLEAR_SCREEN: &[u8] = b"\x1b[H\x1b[2J";
 /* 输入通道容量；读线程是阻塞读，满了就背压到它，不丢事件 */
 const INPUT_CAPACITY: usize = 256;
+/* 一次合并写入的字节上限；达到后先发出去，剩下的留给下一轮，单个请求不会无限变大 */
+const MAX_BATCH_BYTES: usize = 4096;
 
 /* 本地终端产生的输入事件；与 crossterm 的 Event 分开，测试里可以直接构造 */
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,11 +145,16 @@ pub fn key_to_bytes(ev: &KeyEvent) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/* Ctrl+字符对应的控制字节。Ctrl+] 在 Windows 上报告为 Char(']')，传统 Unix 终端里 0x1d 被报告为 Char('5') */
+/* Ctrl+字符对应的控制字节。Ctrl+] 在 Windows 上报告为 Char(']')，传统 Unix 终端里 0x1d 被报告为 Char('5')；
+ * '5' 的映射只在 Unix 生效，Windows 上 Ctrl+5 是另一个键，不能让它触发脱离前缀 */
 fn ctrl_byte(c: char) -> Option<u8> {
+    #[cfg(unix)]
+    if c == '5' {
+        return Some(DETACH_PREFIX);
+    }
     match c {
         'a'..='z' | 'A'..='Z' => Some(c as u8 & 0x1f),
-        ']' | '5' => Some(DETACH_PREFIX),
+        ']' => Some(DETACH_PREFIX),
         '[' => Some(0x1b),
         '\\' => Some(0x1c),
         '^' => Some(0x1e),
@@ -213,13 +220,14 @@ fn drain_frames(
     Ok(())
 }
 
-/* 发送输入；被拒绝只提示一行并继续，其他错误向上返回 */
+/* 发送输入；被拒绝只提示一行并继续，会话刚被关闭(not_found)视为已结束，其他错误向上返回。
+ * 返回 true 表示会话已经不存在 */
 async fn send_write(
     client: &CoreClient,
     session: &str,
     data: Vec<u8>,
     out: &mut (dyn Write + Send),
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     match client
         .request(RequestBody::Write {
             session: session.to_string(),
@@ -227,14 +235,83 @@ async fn send_write(
         })
         .await
     {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(false),
         Err(ClientError::Core { code, .. }) if code == "input_disabled" || code == "readonly" => {
             out.write_all(INPUT_DISABLED_NOTICE)?;
             out.flush()?;
-            Ok(())
+            Ok(false)
         }
+        /* 用户正敲键盘时会话被别人关掉很常见，不应表现为错误退出 */
+        Err(ClientError::Core { code, .. }) if code == "not_found" => Ok(true),
         Err(e) => Err(e.into()),
     }
+}
+
+/* 发 continue；没有暂停时它什么也不做。返回 true 表示会话已经不存在 */
+async fn continue_session(client: &CoreClient, session: &str) -> anyhow::Result<bool> {
+    match client
+        .request(RequestBody::Continue {
+            session: session.to_string(),
+        })
+        .await
+    {
+        Ok(_) => Ok(false),
+        Err(ClientError::Core { code, .. }) if code == "not_found" => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/* 事件丢失后的重新同步：本连接的广播溢出(Lagged)和 core 发来的 events_lagged 共用。
+ * 丢掉的事件里可能有本会话的 session_closed，也可能有 paused，所以先重新列出会话，
+ * 还在就补一个 continue(没暂停时无害)。返回 true 表示会话已经不存在 */
+async fn resync(client: &CoreClient, session: &str) -> anyhow::Result<bool> {
+    let listing = client.request(RequestBody::ListSessions).await?;
+    if find_session(&listing, session).is_none() {
+        return Ok(true);
+    }
+    continue_session(client, session).await
+}
+
+/* 取下一个输入；上一批被扣下的非按键事件优先。carry.take 是同步完成的，所以在 select 里被丢弃也不会丢事件 */
+async fn next_input(carry: &mut Option<InputEvent>, inputs: &mut mpsc::Receiver<InputEvent>) -> Option<InputEvent> {
+    if let Some(event) = carry.take() {
+        return Some(event);
+    }
+    inputs.recv().await
+}
+
+/* 把队列里已经到达的连续按键合并成一次写入，粘贴大段文本或按住按键时不会一键一个请求。
+ * 顺序严格保持：遇到非按键事件就扣下放进 carry，遇到脱离就停，批量字节达到上限也停。
+ * 返回(要写入的字节, 是否要脱离) */
+fn collect_keys(
+    first: KeyEvent,
+    detach: &mut DetachState,
+    inputs: &mut mpsc::Receiver<InputEvent>,
+    carry: &mut Option<InputEvent>,
+) -> (Vec<u8>, bool) {
+    let mut batch = Vec::new();
+    let mut current = first;
+    loop {
+        if let Some(bytes) = key_to_bytes(&current) {
+            match detach.feed(&bytes) {
+                DetachAction::Nothing => {}
+                DetachAction::Detach => return (batch, true),
+                DetachAction::Send(data) => batch.extend_from_slice(&data),
+            }
+        }
+        if batch.len() >= MAX_BATCH_BYTES {
+            break;
+        }
+        match inputs.try_recv() {
+            Ok(InputEvent::Key(next)) => current = next,
+            Ok(other) => {
+                *carry = Some(other);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    (batch, false)
 }
 
 /* 发送尺寸；失败不影响 attach，连接真的断了会由帧通道关闭体现 */
@@ -249,14 +326,18 @@ async fn send_resize(client: &CoreClient, session: &str, cols: u16, rows: u16) {
 }
 
 /* 事件对本会话意味着什么 */
+#[derive(Debug, PartialEq, Eq)]
 enum EventAction {
     Ignore,
     Continue,
+    /* core 丢了本连接的事件，需要重新列出会话确认状态 */
+    Relist,
     End(String),
 }
 
 fn classify_event(event: &Value, id: u64) -> EventAction {
     match event["event"].as_str() {
+        Some("events_lagged") => EventAction::Relist,
         /* paused 的会话字段叫 session，其余事件叫 id */
         Some("paused") if event["session"].as_u64() == Some(id) => EventAction::Continue,
         Some("session_closed") if event["id"].as_u64() == Some(id) => {
@@ -314,6 +395,8 @@ pub async fn run_attach(
         .ok_or_else(|| anyhow!("subscribe result has no sub"))?;
 
     let mut detach = DetachState::default();
+    /* 批量合并时被扣下的非按键事件，下一轮最先处理，保证与按键的相对顺序不变 */
+    let mut carry: Option<InputEvent> = None;
     loop {
         /* biased 且帧在前：已到达的输出先于结束事件和键盘输入写到屏幕 */
         tokio::select! {
@@ -331,7 +414,16 @@ pub async fn run_attach(
                 Ok(event) => match classify_event(&event, id) {
                     EventAction::Ignore => {}
                     EventAction::Continue => {
-                        client.request(RequestBody::Continue { session: key.clone() }).await?;
+                        if continue_session(client, &key).await? {
+                            drain_frames(&mut frames, sub, out)?;
+                            return Ok(AttachEnd::SessionEnded("gone".to_string()));
+                        }
+                    }
+                    EventAction::Relist => {
+                        if resync(client, &key).await? {
+                            drain_frames(&mut frames, sub, out)?;
+                            return Ok(AttachEnd::SessionEnded("gone".to_string()));
+                        }
                     }
                     EventAction::End(reason) => {
                         drain_frames(&mut frames, sub, out)?;
@@ -339,44 +431,37 @@ pub async fn run_attach(
                     }
                 },
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    /* 丢了事件：可能错过 session_closed，也可能错过 paused，所以查一次列表并补发 continue
-                     * (没有暂停时 continue 什么也不做) */
-                    let listing = client.request(RequestBody::ListSessions).await?;
-                    if find_session(&listing, &key).is_none() {
+                    if resync(client, &key).await? {
                         drain_frames(&mut frames, sub, out)?;
                         return Ok(AttachEnd::SessionEnded("gone".to_string()));
                     }
-                    client.request(RequestBody::Continue { session: key.clone() }).await?;
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     return Ok(AttachEnd::SessionEnded("connection closed".to_string()));
                 }
             },
-            input = inputs.recv() => match input {
+            input = next_input(&mut carry, &mut inputs) => match input {
                 None => return Ok(AttachEnd::InputClosed),
-                Some(InputEvent::Key(key_event)) => {
-                    let Some(bytes) = key_to_bytes(&key_event) else { continue };
-                    /* 只读时也要经过状态机，脱离键才有效 */
-                    match detach.feed(&bytes) {
-                        DetachAction::Nothing => {}
-                        DetachAction::Detach => {
-                            /* 脱离时连接即将关闭，取消订阅失败也无所谓 */
-                            let _ = client.request(RequestBody::Unsubscribe { session: key.clone() }).await;
-                            return Ok(AttachEnd::Detached);
-                        }
-                        DetachAction::Send(bytes) => {
-                            if !readonly {
-                                send_write(client, &key, bytes, out).await?;
-                            }
-                        }
+                Some(InputEvent::Key(first)) => {
+                    /* 只读时也要经过状态机，脱离键才有效；字节照常合并，只是最后不写 */
+                    let (bytes, do_detach) = collect_keys(first, &mut detach, &mut inputs, &mut carry);
+                    if !readonly && !bytes.is_empty() && send_write(client, &key, bytes, out).await? {
+                        drain_frames(&mut frames, sub, out)?;
+                        return Ok(AttachEnd::SessionEnded("gone".to_string()));
+                    }
+                    if do_detach {
+                        /* 脱离前的字节已经先发出；连接即将关闭，取消订阅失败也无所谓 */
+                        let _ = client.request(RequestBody::Unsubscribe { session: key.clone() }).await;
+                        return Ok(AttachEnd::Detached);
                     }
                 }
                 Some(InputEvent::Paste(text)) => {
                     /* 粘贴紧跟在 Ctrl+] 之后时，被扣住的 0x1d 要和粘贴内容一起发出 */
                     let mut bytes = if detach.disarm() { vec![DETACH_PREFIX] } else { Vec::new() };
                     bytes.extend_from_slice(text.as_bytes());
-                    if !readonly {
-                        send_write(client, &key, bytes, out).await?;
+                    if !readonly && send_write(client, &key, bytes, out).await? {
+                        drain_frames(&mut frames, sub, out)?;
+                        return Ok(AttachEnd::SessionEnded("gone".to_string()));
                     }
                 }
                 Some(InputEvent::Resize(cols, rows)) => {
@@ -521,7 +606,89 @@ mod tests {
     fn key_to_bytes_ctrl_bracket() {
         /* Windows 报告 Char(']')，Unix 的传统终端把 0x1d 报告成 Char('5') */
         assert_eq!(key_to_bytes(&ctrl(']')), Some(vec![0x1d]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_to_bytes_ctrl_five_is_detach_prefix_on_unix() {
         assert_eq!(key_to_bytes(&ctrl('5')), Some(vec![0x1d]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn key_to_bytes_ctrl_five_does_not_arm_detach_on_windows() {
+        assert_eq!(key_to_bytes(&ctrl('5')), None);
+    }
+
+    #[test]
+    fn classify_event_maps_wire_events() {
+        let lagged = serde_json::json!({"type": "event", "event": "events_lagged", "missed": 12});
+        assert_eq!(classify_event(&lagged, 1), EventAction::Relist);
+        let paused = serde_json::json!({"type": "event", "event": "paused", "session": 1});
+        assert_eq!(classify_event(&paused, 1), EventAction::Continue);
+        let closed = serde_json::json!({"type": "event", "event": "session_closed", "id": 1, "reason": "exited"});
+        assert_eq!(classify_event(&closed, 1), EventAction::End("exited".to_string()));
+        let exited = serde_json::json!({"type": "event", "event": "exited", "id": 1, "code": 3});
+        assert_eq!(
+            classify_event(&exited, 1),
+            EventAction::End("exited code=3".to_string())
+        );
+    }
+
+    #[test]
+    fn classify_event_ignores_other_sessions() {
+        let closed = serde_json::json!({"type": "event", "event": "session_closed", "id": 2, "reason": "x"});
+        assert_eq!(classify_event(&closed, 1), EventAction::Ignore);
+        let exited = serde_json::json!({"type": "event", "event": "exited", "id": 2, "code": 0});
+        assert_eq!(classify_event(&exited, 1), EventAction::Ignore);
+        let paused = serde_json::json!({"type": "event", "event": "paused", "session": 2});
+        assert_eq!(classify_event(&paused, 1), EventAction::Ignore);
+    }
+
+    #[test]
+    fn collect_keys_merges_in_order_and_stops_at_non_key() {
+        let (tx, mut rx) = mpsc::channel(16);
+        for c in "bc".chars() {
+            tx.try_send(InputEvent::Key(press(KeyCode::Char(c)))).unwrap();
+        }
+        tx.try_send(InputEvent::Resize(80, 24)).unwrap();
+        tx.try_send(InputEvent::Key(press(KeyCode::Char('z')))).unwrap();
+        let mut detach = DetachState::default();
+        let mut carry = None;
+        let (bytes, do_detach) = collect_keys(press(KeyCode::Char('a')), &mut detach, &mut rx, &mut carry);
+        assert_eq!(bytes, b"abc");
+        assert!(!do_detach);
+        assert_eq!(carry, Some(InputEvent::Resize(80, 24)));
+        /* 被扣下的事件之后的按键仍留在通道里，没有被越过 */
+        assert_eq!(rx.try_recv().unwrap(), InputEvent::Key(press(KeyCode::Char('z'))));
+    }
+
+    #[test]
+    fn collect_keys_sends_bytes_before_detach() {
+        let (tx, mut rx) = mpsc::channel(16);
+        tx.try_send(InputEvent::Key(press(KeyCode::Char('y')))).unwrap();
+        tx.try_send(InputEvent::Key(ctrl(']'))).unwrap();
+        tx.try_send(InputEvent::Key(press(KeyCode::Char('d')))).unwrap();
+        tx.try_send(InputEvent::Key(press(KeyCode::Char('n')))).unwrap();
+        let mut detach = DetachState::default();
+        let mut carry = None;
+        let (bytes, do_detach) = collect_keys(press(KeyCode::Char('x')), &mut detach, &mut rx, &mut carry);
+        assert_eq!(bytes, b"xy");
+        assert!(do_detach);
+        assert_eq!(rx.try_recv().unwrap(), InputEvent::Key(press(KeyCode::Char('n'))));
+    }
+
+    #[test]
+    fn collect_keys_caps_batch_size() {
+        let (tx, mut rx) = mpsc::channel(MAX_BATCH_BYTES + 16);
+        for _ in 0..MAX_BATCH_BYTES + 8 {
+            tx.try_send(InputEvent::Key(press(KeyCode::Char('q')))).unwrap();
+        }
+        let mut detach = DetachState::default();
+        let mut carry = None;
+        let (bytes, _) = collect_keys(press(KeyCode::Char('q')), &mut detach, &mut rx, &mut carry);
+        assert_eq!(bytes.len(), MAX_BATCH_BYTES);
+        assert!(rx.try_recv().is_ok(), "the rest stays queued for the next round");
     }
 
     #[test]

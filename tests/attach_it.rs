@@ -258,6 +258,91 @@ async fn attach_ends_when_session_closed() {
 }
 
 #[tokio::test]
+async fn attach_ignores_other_session_close() {
+    timeout(TEST_LIMIT, async {
+        let home = tempfile::tempdir().unwrap();
+        let (port, server) = start_server(home.path(), false).await;
+        let mut other = Client::connect(port, "aiclient", "ai").await;
+        other.ok(create_terminal("m1")).await;
+        other.ok(create_terminal("m2")).await;
+        let before = clients_of(&mut other, "m1").await;
+
+        let mut client = attach_client(home.path()).await;
+        let (tx, rx) = mpsc::channel(64);
+        let buf = SharedBuf::default();
+        let mut out = buf.clone();
+        let run = run_attach(&mut client, "m1", false, rx, &mut out, None);
+        let driver = async {
+            wait_clients(&mut other, "m1", before + 1).await;
+            /* 关掉另一个会话；attach 收到的 session_closed 事件 id 不是自己的，必须忽略 */
+            other.ok(json!({"type": "close_session", "session": "m2"})).await;
+            /* 之后 m1 的输出仍然到达，说明 attach 没有因此结束 */
+            let line = format!("{}\r", echo_command("still_al", "ive"));
+            other.ok(write_body("m1", line.as_bytes())).await;
+            buf.wait_for("still_alive").await;
+            press_detach(&tx).await;
+        };
+        let (end, ()) = tokio::join!(run, driver);
+        assert_eq!(end.unwrap(), AttachEnd::Detached);
+
+        other.ok(json!({"type": "close_session", "session": "m1"})).await;
+        client.close().await;
+        stop_server(server).await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn attach_batches_queued_keys_into_one_write() {
+    timeout(TEST_LIMIT, async {
+        let home = tempfile::tempdir().unwrap();
+        let (port, server) = start_server(home.path(), false).await;
+        let mut other = Client::connect(port, "aiclient", "ai").await;
+        other.ok(create_terminal("m1")).await;
+
+        let mut client = attach_client(home.path()).await;
+        let (tx, rx) = mpsc::channel(512);
+        /* 200 个按键在 run_attach 开始处理之前就全部排进队列 */
+        let text: String = "0123456789".repeat(20);
+        for c in text.chars() {
+            tx.try_send(key(KeyCode::Char(c), KeyModifiers::NONE)).unwrap();
+        }
+        let buf = SharedBuf::default();
+        let mut out = buf.clone();
+        let run = run_attach(&mut client, "m1", false, rx, &mut out, None);
+        let driver = async {
+            /* 日志里出现 human 输入后再脱离，这时整批已经写完 */
+            loop {
+                if export_text(&mut other, "m1").await.contains(&text) {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+            press_detach(&tx).await;
+        };
+        let (end, ()) = tokio::join!(run, driver);
+        assert_eq!(end.unwrap(), AttachEnd::Detached);
+
+        /* 文本导出里每个 Write 请求占一行：整串完整出现在同一行，说明它是一次请求而不是 200 次 */
+        let log = export_text(&mut other, "m1").await;
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains("human:attacher")).collect();
+        assert!(lines.iter().any(|l| l.ends_with(&text)), "{log}");
+        assert!(
+            lines.len() < 20,
+            "expected few write requests, got {}: {log}",
+            lines.len()
+        );
+
+        other.ok(json!({"type": "close_session", "session": "m1"})).await;
+        client.close().await;
+        stop_server(server).await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
 async fn attach_unknown_session_not_found() {
     timeout(TEST_LIMIT, async {
         let home = tempfile::tempdir().unwrap();
