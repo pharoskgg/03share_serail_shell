@@ -127,13 +127,13 @@
 - `SessionTreeItem` 显示会话名、类型、摘要、状态、订阅客户端数和输入开关。
 - 注册命令：`sharecore.refreshSessions`、`sharecore.attachSession`、`sharecore.closeSession`。
 
-- [ ] **步骤 1：** 注册 `sharecore.sessions` TreeView，树项区分终端/串口与运行中/断开/退出状态。
-- [ ] **步骤 2：** 监听 `session_created`、`session_closed`、`exited`、`disconnected`、`reconnected` 和 `input_changed`，更新对应树项。
-- [ ] **步骤 3：** 对 `events_lagged` 重新请求列表；手动刷新命令也请求 `list_sessions`。
-- [ ] **步骤 4：** 实现显式关闭会话命令，调用 `close_session`，关闭前确认会结束会话进程/释放串口。
-- [ ] **步骤 5：** `attachSession` 命令支持从树项或 QuickPick 选择现有会话，并交由后续 `SharedSessionTerminal` 打开。
-- [ ] **步骤 6：** 运行 `npm run compile`；预期视图、命令和客户端事件类型编译成功。
-- [ ] **步骤 7：** 提交会话视图，提交说明：`feat: 增加会话管理视图`。
+- [x] **步骤 1：** 注册 `sharecore.sessions` TreeView，树项区分终端/串口与运行中/断开/退出状态。
+- [x] **步骤 2：** 监听 `session_created`、`session_closed`、`exited`、`disconnected`、`reconnected` 和 `input_changed`，更新对应树项。
+- [x] **步骤 3：** 对 `events_lagged` 重新请求列表；手动刷新命令也请求 `list_sessions`。
+- [x] **步骤 4：** 实现显式关闭会话命令，调用 `close_session`，关闭前确认会结束会话进程/释放串口。
+- [x] **步骤 5：** `attachSession` 命令支持从树项或 QuickPick 选择现有会话，并交由后续 `SharedSessionTerminal` 打开。
+- [x] **步骤 6：** 运行 `npm run compile`；预期视图、命令和客户端事件类型编译成功。
+- [x] **步骤 7：** 提交会话视图，提交说明：`feat: 增加会话管理视图`。
 
 ### Task 4：实现 VS Code Terminal attach/detach
 

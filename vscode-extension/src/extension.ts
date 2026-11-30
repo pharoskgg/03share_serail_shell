@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import { CoreClient } from "./coreClient";
-import { CoreSession } from "./protocol";
+import { pickSession, sessionFromArgument, SessionTreeProvider } from "./sessionProvider";
 
 let sharedClient: CoreClient | undefined;
 
@@ -15,11 +15,14 @@ export function activate(context: vscode.ExtensionContext): void {
   const output = vscode.window.createOutputChannel("ShareCore");
   const client = new CoreClient(context, output);
   sharedClient = client;
+  const provider = new SessionTreeProvider(client, output);
+  const treeView = vscode.window.createTreeView("sharecore.sessions", {
+    treeDataProvider: provider,
+  });
   const refreshCommand = vscode.commands.registerCommand("sharecore.refreshSessions", async () => {
     try {
-      await client.connect();
-      const result = await client.request<{ sessions: CoreSession[] }>({ type: "list_sessions" });
-      await vscode.window.showInformationMessage(`已连接 sharecore，当前有 ${result.sessions.length} 个会话。`);
+      await provider.refresh();
+      await vscode.window.showInformationMessage(`已刷新共享会话，共 ${provider.getChildren().length} 个。`);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       output.appendLine(`连接失败：${message}`);
@@ -27,7 +30,69 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   });
 
-  context.subscriptions.push(output, refreshCommand, new vscode.Disposable(() => void client.dispose()));
+  const attachCommand = vscode.commands.registerCommand(
+    "sharecore.attachSession",
+    async (argument?: unknown) => {
+      try {
+        let session = sessionFromArgument(argument, provider);
+        if (!session) {
+          const sessions = await provider.getSessions();
+          session = await pickSession(provider, sessions);
+        }
+        if (!session) {
+          return;
+        }
+        await vscode.commands.executeCommand("sharecore.openSessionTerminal", session);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        output.appendLine(`Attach 会话失败：${message}`);
+        await vscode.window.showErrorMessage(`无法 Attach 会话：${message}`);
+      }
+    },
+  );
+
+  const closeCommand = vscode.commands.registerCommand(
+    "sharecore.closeSession",
+    async (argument?: unknown) => {
+      try {
+        let session = sessionFromArgument(argument, provider);
+        if (!session) {
+          const sessions = await provider.getSessions();
+          session = await pickSession(provider, sessions);
+        }
+        if (!session) {
+          return;
+        }
+
+        const choice = await vscode.window.showWarningMessage(
+          `关闭“${session.name}”会结束关联的终端进程或释放串口，是否继续？`,
+          { modal: true },
+          "关闭会话",
+        );
+        if (choice !== "关闭会话") {
+          return;
+        }
+
+        await client.closeSession(String(session.id));
+        await provider.refresh();
+        await vscode.window.showInformationMessage(`已关闭共享会话“${session.name}”。`);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        output.appendLine(`关闭会话失败：${message}`);
+        await vscode.window.showErrorMessage(`无法关闭会话：${message}`);
+      }
+    },
+  );
+
+  context.subscriptions.push(
+    output,
+    client,
+    provider,
+    treeView,
+    refreshCommand,
+    attachCommand,
+    closeCommand,
+  );
 }
 
 export async function deactivate(): Promise<void> {

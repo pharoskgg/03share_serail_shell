@@ -135,6 +135,15 @@ export class CoreClient implements vscode.Disposable {
     });
   }
 
+  async listSessions(): Promise<CoreSession[]> {
+    const result = await this.request<{ sessions: CoreSession[] }>({ type: "list_sessions" });
+    return result.sessions;
+  }
+
+  async closeSession(session: string): Promise<void> {
+    await this.request<Record<string, never>>({ type: "close_session", session });
+  }
+
   async subscribe(session: string): Promise<number> {
     const result = await this.request<{ sub: number }>({ type: "subscribe", session });
     return result.sub;

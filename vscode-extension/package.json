@@ -16,13 +16,23 @@
   "main": "./dist/extension.js",
   "activationEvents": [
     "onView:sharecore.sessions",
-    "onCommand:sharecore.refreshSessions"
+    "onCommand:sharecore.refreshSessions",
+    "onCommand:sharecore.attachSession",
+    "onCommand:sharecore.closeSession"
   ],
   "contributes": {
     "commands": [
       {
         "command": "sharecore.refreshSessions",
         "title": "ShareCore: 刷新会话"
+      },
+      {
+        "command": "sharecore.attachSession",
+        "title": "ShareCore: Attach 会话"
+      },
+      {
+        "command": "sharecore.closeSession",
+        "title": "ShareCore: 关闭会话"
       }
     ],
     "views": {
@@ -30,6 +40,27 @@
         {
           "id": "sharecore.sessions",
           "name": "ShareCore 会话"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "sharecore.refreshSessions",
+          "when": "view == sharecore.sessions",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "sharecore.attachSession",
+          "when": "view == sharecore.sessions && viewItem == sharecore.session",
+          "group": "1_actions"
+        },
+        {
+          "command": "sharecore.closeSession",
+          "when": "view == sharecore.sessions && viewItem == sharecore.session",
+          "group": "1_actions"
         }
       ]
     }
