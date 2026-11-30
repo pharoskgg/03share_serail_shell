@@ -1,6 +1,9 @@
 .vscode/**
 src/**
 **/*.ts
+**/*.map
 tsconfig.json
 package-lock.json
 npm-debug.log
+node_modules/**
+!node_modules/ws/**

@@ -230,13 +230,13 @@
 - 工件名：`artifacts/sharecore-vscode-<target>-<version>.vsix`。
 - GitHub Actions 每个平台 runner 生成独立 VSIX 并上传 artifact；不发布 Marketplace。
 
-- [ ] **步骤 1：** 实现 target 到 Rust triple、VSIX target、二进制文件名的映射；未知 target 立即失败。
-- [ ] **步骤 2：** 实现 `cargo build --release --locked --target <triple>`、二进制暂存和 `vsce package --target <target>`；打包前检查二进制不是调试路径且目标文件存在。
-- [ ] **步骤 3：** 收紧 `.vscodeignore`，确保 VSIX 包含 `dist/`、正确的二进制和运行时依赖，不含 `node_modules` 开发依赖、Rust 源码和其他平台二进制。
-- [ ] **步骤 4：** 增加 GitHub Actions 四目标矩阵：Windows x64、Linux x64、macOS x64、macOS ARM64；Windows runner 安装 GNU/MinGW 构建工具，macOS 两个架构在相应 runner 上原生构建。
-- [ ] **步骤 5：** workflow 运行 `npm ci`、`npm run compile`、目标 Rust release build、目标 VSIX package，并上传四个命名 artifact；不得配置 publish token 或发布步骤。
-- [ ] **步骤 6：** 在当前 Windows x64 工作区运行 `node scripts/package-vsix.mjs --target win32-x64`；预期生成 Windows x64 `.vsix` 且包内有 `sharecore.exe`。
-- [ ] **步骤 7：** 提交目标打包与 CI，提交说明：`build: 打包四个平台的 VSIX`。
+- [x] **步骤 1：** 实现 target 到 Rust triple、VSIX target、二进制文件名的映射；未知 target 立即失败。
+- [x] **步骤 2：** 实现 `cargo build --release --locked --target <triple>`、二进制暂存和 `vsce package --target <target>`；打包前检查二进制不是调试路径且目标文件存在。
+- [x] **步骤 3：** 收紧 `.vscodeignore`，确保 VSIX 包含 `dist/`、正确的二进制和运行时依赖，不含 `node_modules` 开发依赖、Rust 源码和其他平台二进制。
+- [x] **步骤 4：** 增加 GitHub Actions 四目标矩阵：Windows x64、Linux x64、macOS x64、macOS ARM64；Windows runner 安装 GNU/MinGW 构建工具，macOS 两个架构在相应 runner 上原生构建。
+- [x] **步骤 5：** workflow 运行 `npm ci`、`npm run compile`、目标 Rust release build、目标 VSIX package，并上传四个命名 artifact；不得配置 publish token 或发布步骤。
+- [x] **步骤 6：** 在当前 Windows x64 工作区运行 `node scripts/package-vsix.mjs --target win32-x64`；生成 `artifacts/sharecore-vscode-win32-x64-0.1.0.vsix`，包内含 `sharecore.exe`。
+- [x] **步骤 7：** 提交目标打包与 CI，提交说明：`build: 打包四个平台的 VSIX`。
 
 ### Task 8：补充中文用户文档并生成本机交付包
 

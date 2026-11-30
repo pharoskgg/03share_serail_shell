@@ -1,0 +1,64 @@
+name: 打包 VS Code 插件
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "vscode-v*"
+
+jobs:
+  package:
+    name: 打包 ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: win32-x64
+            rust-target: x86_64-pc-windows-gnu
+            os: windows-2022
+          - target: linux-x64
+            rust-target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: darwin-x64
+            rust-target: x86_64-apple-darwin
+            os: macos-15-intel
+          - target: darwin-arm64
+            rust-target: aarch64-apple-darwin
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust-target }}
+      - name: 安装 Windows GNU 链接器
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-toolchain
+          path-type: inherit
+      - name: 添加 Windows GNU 链接器到 PATH
+        if: runner.os == 'Windows'
+        run: Add-Content -Path $env:GITHUB_PATH -Value "$env:MSYS2_LOCATION\mingw64\bin"
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs['msys2-location'] }}
+      - name: 安装插件依赖
+        run: npm ci
+        working-directory: vscode-extension
+      - name: 编译插件
+        run: npm run compile
+        working-directory: vscode-extension
+      - name: 构建 core 并打包 VSIX
+        run: node scripts/package-vsix.mjs --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sharecore-vscode-${{ matrix.target }}
+          path: artifacts/sharecore-vscode-${{ matrix.target }}-*.vsix
+          if-no-files-found: error
+          retention-days: 30
