@@ -18,7 +18,9 @@
     "onView:sharecore.sessions",
     "onCommand:sharecore.refreshSessions",
     "onCommand:sharecore.attachSession",
-    "onCommand:sharecore.closeSession"
+    "onCommand:sharecore.closeSession",
+    "onCommand:sharecore.createTerminal",
+    "onCommand:sharecore.createSerial"
   ],
   "contributes": {
     "commands": [
@@ -29,6 +31,14 @@
       {
         "command": "sharecore.attachSession",
         "title": "ShareCore: Attach 会话"
+      },
+      {
+        "command": "sharecore.createTerminal",
+        "title": "ShareCore: 新建终端会话"
+      },
+      {
+        "command": "sharecore.createSerial",
+        "title": "ShareCore: 新建串口会话"
       },
       {
         "command": "sharecore.closeSession",
@@ -48,7 +58,20 @@
         {
           "command": "sharecore.refreshSessions",
           "when": "view == sharecore.sessions",
-          "group": "navigation"
+          "group": "navigation@1",
+          "icon": "$(refresh)"
+        },
+        {
+          "command": "sharecore.createTerminal",
+          "when": "view == sharecore.sessions",
+          "group": "navigation@2",
+          "icon": "$(terminal)"
+        },
+        {
+          "command": "sharecore.createSerial",
+          "when": "view == sharecore.sessions",
+          "group": "navigation@3",
+          "icon": "$(plug)"
         }
       ],
       "view/item/context": [

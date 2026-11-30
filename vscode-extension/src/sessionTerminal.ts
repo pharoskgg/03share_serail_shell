@@ -25,6 +25,7 @@ export class SharedSessionTerminal implements vscode.Pseudoterminal {
   private readonly subscriptions: vscode.Disposable[];
   private decoder = new TextDecoder("utf-8");
   private dimensions: vscode.TerminalDimensions | undefined;
+  private lastSentSize: readonly [number, number] | undefined;
   private subId: number | undefined;
   private pendingFrames: CoreFrame[] = [];
   private subscriptionPromise: Promise<void> | undefined;
@@ -102,6 +103,7 @@ export class SharedSessionTerminal implements vscode.Pseudoterminal {
       }
       await this.sendInitialResize();
       await this.subscribe();
+      await this.sendInitialResize();
       if (!this.closed) {
         this.writeNotice(`已 Attach 到“${this.session.name}”。关闭此终端只会断开，不会关闭共享会话。`);
       }
@@ -167,8 +169,12 @@ export class SharedSessionTerminal implements vscode.Pseudoterminal {
   private async sendResize(dimensions: vscode.TerminalDimensions): Promise<void> {
     const cols = Math.max(1, Math.min(65535, Math.trunc(dimensions.columns)));
     const rows = Math.max(1, Math.min(65535, Math.trunc(dimensions.rows)));
+    if (this.lastSentSize?.[0] === cols && this.lastSentSize[1] === rows) {
+      return;
+    }
     try {
       await this.client.resize(String(this.session.id), cols, rows);
+      this.lastSentSize = [cols, rows];
     } catch (error) {
       this.writeNotice(`同步终端尺寸失败：${errorMessage(error)}`);
     }
@@ -289,6 +295,7 @@ export class SharedSessionTerminal implements vscode.Pseudoterminal {
       return;
     }
     this.subId = undefined;
+    this.lastSentSize = undefined;
     this.writeNotice("与 sharecore 的连接已中断，正在尝试重连…");
     this.startReconnectLoop();
   }
@@ -316,6 +323,7 @@ export class SharedSessionTerminal implements vscode.Pseudoterminal {
           }
           await this.sendInitialResize();
           await this.subscribe();
+          await this.sendInitialResize();
           if (!this.closed && this.subId !== undefined) {
             this.writeNotice(`已重新连接并 Attach 到“${this.session.name}”。`);
             return;

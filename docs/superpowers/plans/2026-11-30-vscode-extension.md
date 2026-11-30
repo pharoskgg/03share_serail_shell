@@ -169,16 +169,16 @@
 
 **接口：**
 
-- `createTerminalSession(client, workspaceFolder?): Promise<CoreSession>`：以首个 workspace folder 为默认 `cwd`，可选择名称。
-- `createSerialSession(client): Promise<CoreSession>`：枚举端口并收集串口参数。
+- `createTerminalSession(client, workspaceFolder?): Promise<CoreSession | undefined>`：以首个 workspace folder 为默认 `cwd`，可选择名称；用户取消输入时返回 `undefined`。
+- `createSerialSession(client): Promise<CoreSession | undefined>`：枚举端口并收集串口参数；用户取消选择时返回 `undefined`。
 - 注册命令：`sharecore.createTerminal`、`sharecore.createSerial`。
 
-- [ ] **步骤 1：** 实现创建终端命令，名称可选，工作目录缺省为当前首个工作区；参数按 core 的 `create_session` schema 发送。
-- [ ] **步骤 2：** 实现串口端口 QuickPick，数据来自 `list_serial_ports`，显示端口名和描述。
-- [ ] **步骤 3：** 通过 QuickPick/InputBox 收集波特率、数据位、校验位、停止位、流控、自动重连和可选会话名；缺省值固定为 `115200/8/none/1/none/reconnect=true`。
-- [ ] **步骤 4：** 成功创建后刷新树并可选择立即 attach；串口端口已占用等 core 错误映射为中文提示，不丢失错误原因。
-- [ ] **步骤 5：** 运行 `npm run compile`；预期创建流程与视图入口编译成功。
-- [ ] **步骤 6：** 提交创建流程，提交说明：`feat: 增加终端和串口会话创建`。
+- [x] **步骤 1：** 实现创建终端命令，名称可选，工作目录缺省为当前首个工作区；参数按 core 的 `create_session` schema 发送。
+- [x] **步骤 2：** 实现串口端口 QuickPick，数据来自 `list_serial_ports`，显示端口名和描述。
+- [x] **步骤 3：** 通过 QuickPick/InputBox 收集波特率、数据位、校验位、停止位、流控、自动重连和可选会话名；缺省值固定为 `115200/8/none/1/none/reconnect=true`。
+- [x] **步骤 4：** 成功创建后刷新树并可选择立即 attach；串口端口已占用等 core 错误映射为中文提示，不丢失错误原因。
+- [x] **步骤 5：** 运行 `npm run compile`；预期创建流程与视图入口编译成功。
+- [x] **步骤 6：** 提交创建流程，提交说明：`feat: 增加终端和串口会话创建`。
 
 ### Task 6：实现内置二进制提取与 Claude Code MCP 接入
 

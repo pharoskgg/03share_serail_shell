@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { CoreClient } from "./coreClient";
 import { pickSession, sessionFromArgument, SessionTreeProvider } from "./sessionProvider";
+import { createSerialSession, createTerminalSession, sessionCreationError } from "./sessionCreation";
 import { SharedSessionTerminal } from "./sessionTerminal";
 
 let sharedClient: CoreClient | undefined;
@@ -69,6 +70,50 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   );
 
+  const createTerminalCommand = vscode.commands.registerCommand("sharecore.createTerminal", async () => {
+    try {
+      const session = await createTerminalSession(client);
+      if (!session) {
+        return;
+      }
+      await provider.refresh();
+      const action = await vscode.window.showInformationMessage(
+        `终端会话“${session.name}”已创建。`,
+        "立即 Attach",
+        "稍后",
+      );
+      if (action === "立即 Attach") {
+        await vscode.commands.executeCommand("sharecore.openSessionTerminal", session);
+      }
+    } catch (error) {
+      const message = sessionCreationError(error);
+      output.appendLine(message);
+      await vscode.window.showErrorMessage(message);
+    }
+  });
+
+  const createSerialCommand = vscode.commands.registerCommand("sharecore.createSerial", async () => {
+    try {
+      const session = await createSerialSession(client);
+      if (!session) {
+        return;
+      }
+      await provider.refresh();
+      const action = await vscode.window.showInformationMessage(
+        `串口会话“${session.name}”已就绪。`,
+        "立即 Attach",
+        "稍后",
+      );
+      if (action === "立即 Attach") {
+        await vscode.commands.executeCommand("sharecore.openSessionTerminal", session);
+      }
+    } catch (error) {
+      const message = sessionCreationError(error);
+      output.appendLine(message);
+      await vscode.window.showErrorMessage(message);
+    }
+  });
+
   const closeCommand = vscode.commands.registerCommand(
     "sharecore.closeSession",
     async (argument?: unknown) => {
@@ -110,6 +155,8 @@ export function activate(context: vscode.ExtensionContext): void {
     refreshCommand,
     attachCommand,
     openTerminalCommand,
+    createTerminalCommand,
+    createSerialCommand,
     closeCommand,
   );
 }
