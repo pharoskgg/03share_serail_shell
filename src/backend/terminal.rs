@@ -177,6 +177,14 @@ impl BackendFactory for TerminalFactory {
         Ok(None)
     }
 
+    /* 摘要是程序名，没给 program 时是默认 shell */
+    fn summary(&self, params: &Value) -> String {
+        match params.get("program").and_then(Value::as_str) {
+            Some(program) => program.to_string(),
+            None => default_program(),
+        }
+    }
+
     fn open(&self, params: &Value, events: Sender<BackendEvent>) -> Result<Box<dyn SessionBackend>, BackendError> {
         let params = parse_params(params)?;
         let io_err = |e: anyhow::Error| BackendError::Io(e.to_string());
@@ -710,5 +718,11 @@ mod tests {
     #[test]
     fn terminal_dedupe_key_is_none() {
         assert_eq!(TerminalFactory.dedupe_key(&json!({})), Ok(None));
+    }
+
+    #[test]
+    fn terminal_summary_is_program() {
+        assert_eq!(TerminalFactory.summary(&json!({ "program": "bash" })), "bash");
+        assert_eq!(TerminalFactory.summary(&json!({})), default_program());
     }
 }

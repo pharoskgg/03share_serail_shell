@@ -283,6 +283,11 @@ impl BackendFactory for SerialFactory {
         Ok(Some(format!("serial:{}", params.port)))
     }
 
+    /* 摘要是规范化后的端口名；参数非法时 open 会报错，这里给空串即可 */
+    fn summary(&self, params: &Value) -> String {
+        SerialParams::parse(params).map(|p| p.port).unwrap_or_default()
+    }
+
     fn open(&self, params: &Value, events: Sender<BackendEvent>) -> Result<Box<dyn SessionBackend>, BackendError> {
         let params = SerialParams::parse(params)?;
         let port = (self.opener)(&params).map_err(|e| map_open_error(&params.port, e))?;
@@ -844,6 +849,13 @@ mod tests {
             factory.dedupe_key(&json!({ "port": "COM3", "baud": 9600 })),
             Ok(Some("serial:COM3".to_string()))
         );
+    }
+
+    #[test]
+    fn serial_summary_is_port() {
+        let factory = SerialFactory::new();
+        assert_eq!(factory.summary(&json!({ "port": "COM3" })), "COM3");
+        assert_eq!(factory.summary(&json!({ "baud": 9600 })), "");
     }
 
     #[cfg(windows)]

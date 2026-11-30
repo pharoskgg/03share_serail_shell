@@ -167,6 +167,15 @@ pub trait BackendFactory: Send + Sync {
      * @return 已打开的后端；参数非法为 InvalidParams，设备被占用为 Busy，其余失败为 Io
      */
     fn open(&self, params: &Value, events: Sender<BackendEvent>) -> Result<Box<dyn SessionBackend>, BackendError>;
+
+    /**
+     * @brief  会话列表里展示的目标摘要，core 不按 kind 区分，由各工厂自己给出
+     * @param[in] params  open 参数
+     * @return 摘要文本；默认为空
+     */
+    fn summary(&self, _params: &Value) -> String {
+        String::new()
+    }
 }
 
 /* 后端工厂注册表，按 kind 查找；新增后端类型只需注册一个工厂 */
