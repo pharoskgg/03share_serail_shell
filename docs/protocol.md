@@ -376,6 +376,7 @@ core 应答：
 | 请求字段 | 说明 |
 |:---|:---|
 | `since` | 只看这个偏移之后的输出 |
+| `read_max` | 可选。额外返回从 `since` 起最多这么多字节的历史，上限 4 MiB。 |
 | `cond` | 等待条件，见下 |
 | `timeout_ms` | 最长等待毫秒数 |
 
@@ -396,6 +397,8 @@ core 应答：
 | `matched` | 条件是否成立 |
 | `reason` | 结束原因：`command_done`、`quiet`、`fallback_quiet`、`regex` 表示条件成立；`exited` 表示会话已结束，`timeout` 表示超时，这两种情况 `matched` 为 `false` |
 | `next` | 返回时的历史末尾偏移，可作为下一次 `read_history` 或 `wait` 的 `since` |
+| `history` | 提供 `read_max` 时返回。格式与 `read_history` 的 `result` 相同，即使等待期间会话已结束也可读到退出前的输出。 |
+| `state` | 提供 `read_max` 时返回。与 `history` 同时取样的会话状态。 |
 
 等待期间连接仍可收发其他请求。超时不是错误，应答仍是 `ok`。
 

@@ -304,15 +304,18 @@ async fn event_loop(mut events: broadcast::Receiver<crate::session::CoreEvent>, 
 }
 
 impl Conn {
-    /* 服务退出时的收尾：先停掉订阅转发、wait 和事件推送，它们的输出不需要再送达，
-     * 这样队列里只剩已经入队的内容；然后在队尾放 Close，写任务按序写完所有已排队的消息才发关闭帧。
+    /* 服务退出时先停掉订阅转发和事件推送。会话全部结束时，先送出已唤醒的 wait 应答，再发关闭帧。
      * 客户端不读数据时写任务会卡住，由服务端的 SHUTDOWN_DRAIN_MS 超时中止兜底 */
     async fn drain(&mut self, writer: &mut TaskGuard) {
         for state in self.subs.values() {
             state.task.abort();
         }
-        self.waits.abort_all();
         self.events.take();
+        if *self.manager.session_count_watch().borrow() == 0 {
+            while self.waits.join_next().await.is_some() {}
+        } else {
+            self.waits.abort_all();
+        }
         if self.out.send(Outbound::Close).await.is_ok() {
             let _ = (&mut writer.0).await;
         }
@@ -397,13 +400,24 @@ impl Conn {
                 since,
                 cond,
                 timeout_ms,
+                read_max,
             } => {
                 return match check_permission(c, Op::Read).and_then(|_| self.find(&session)) {
                     Ok(s) => {
                         let out = self.out.clone();
                         self.waits.spawn(async move {
                             let text = match s.wait(since, cond, Duration::from_millis(timeout_ms)).await {
-                                Ok(outcome) => ok_response(id, wait_result(&outcome)),
+                                Ok(outcome) => {
+                                    let mut result = wait_result(&outcome);
+                                    if let Some(max) = read_max {
+                                        /* 即使会话已经移出会话表，这个等待任务仍持有它。 */
+                                        let (history, state) = s.read_with_state(since, max.min(HISTORY_READ_MAX));
+                                        result["history"] = history_result(&history);
+                                        result["state"] = serde_json::json!(state);
+                                        result["next"] = serde_json::json!(history.next);
+                                    }
+                                    ok_response(id, result)
+                                }
                                 Err(e) => core_error_response(id, &e),
                             };
                             let _ = out.send(Outbound::Text(text)).await;

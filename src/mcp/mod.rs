@@ -14,14 +14,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinSet;
 
 use crate::client::{hello_for, ClientError, CoreClient};
@@ -301,11 +301,11 @@ impl ToolCall {
         })
     }
 
-    /* 连接断开后能否安全地重发：write 可能已经送达，open/close 重发会产生重复或 not_found，这三类只报错 */
+    /* 只重试查询。断线前的状态修改可能已经生效，重连后的会话编号也可能指向新会话。 */
     fn retry_safe(&self) -> bool {
         !matches!(
             self,
-            ToolCall::Write { .. } | ToolCall::Open { .. } | ToolCall::Close { .. }
+            ToolCall::Write { .. } | ToolCall::Open { .. } | ToolCall::Close { .. } | ToolCall::SetInput { .. }
         )
     }
 }
@@ -388,6 +388,25 @@ struct SessionBrief {
     id: u32,
     name: String,
     state: String,
+    created_ms: Option<i64>,
+}
+
+/* core 重启后会从 1 重新分配编号，进程号也可能被操作系统复用。 */
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ReadKey {
+    server_pid: u32,
+    session_id: u32,
+    created_ms: Option<i64>,
+}
+
+impl SessionBrief {
+    fn read_key(&self, client: &CoreClient) -> ReadKey {
+        ReadKey {
+            server_pid: client.server_pid(),
+            session_id: self.id,
+            created_ms: self.created_ms,
+        }
+    }
 }
 
 fn parse_sessions(result: &Value) -> Vec<SessionBrief> {
@@ -400,6 +419,7 @@ fn parse_sessions(result: &Value) -> Vec<SessionBrief> {
                         id: u32::try_from(s["id"].as_u64()?).ok()?,
                         name: s["name"].as_str()?.to_string(),
                         state: s["state"].as_str().unwrap_or("unknown").to_string(),
+                        created_ms: s["created_ms"].as_i64(),
                     })
                 })
                 .collect()
@@ -421,8 +441,12 @@ fn pretty(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+async fn list_sessions(client: &CoreClient) -> Result<Vec<SessionBrief>, ToolFail> {
+    Ok(parse_sessions(&client.request(RequestBody::ListSessions).await?))
+}
+
+fn resolve_session<'a>(list: &'a [SessionBrief], key: &str) -> Result<&'a SessionBrief, ToolFail> {
+    pick_session(list, key).ok_or_else(|| ToolFail::Tool(format!("not_found: no session {key:?}")))
 }
 
 /* 所有 tools/call 任务共享的状态 */
@@ -430,8 +454,8 @@ struct Server {
     name: String,
     home: PathBuf,
     /* 懒连接；tokio 的锁允许持有它跨越连接过程，让并发的第一次调用只连一次 */
-    conn: tokio::sync::Mutex<Option<Arc<CoreClient>>>,
-    reads: Mutex<HashMap<u32, Arc<tokio::sync::Mutex<ReadState>>>>,
+    conn: Mutex<Option<Arc<CoreClient>>>,
+    reads: Mutex<HashMap<ReadKey, Arc<Mutex<ReadState>>>>,
 }
 
 impl Server {
@@ -439,25 +463,12 @@ impl Server {
         Server {
             name,
             home: paths::home(),
-            conn: tokio::sync::Mutex::new(None),
+            conn: Mutex::new(None),
             reads: Mutex::new(HashMap::new()),
         }
     }
 
-    /* 丢弃已不存在的会话的读取偏移 */
-    fn prune_states(&self, alive: &HashSet<u32>) {
-        lock(&self.reads).retain(|id, _| alive.contains(id));
-    }
-
-    fn read_state(&self, id: u32) -> Arc<tokio::sync::Mutex<ReadState>> {
-        Arc::clone(
-            lock(&self.reads)
-                .entry(id)
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(ReadState::new()))),
-        )
-    }
-
-    /* 取得到 core 的连接，没有则连接(必要时拉起 core)；重连成功后顺带清理已消失会话的偏移 */
+    /* 取得到 core 的连接，没有则连接，必要时拉起 core。 */
     async fn client(&self) -> Result<Arc<CoreClient>, ToolFail> {
         let mut guard = self.conn.lock().await;
         if let Some(client) = guard.as_ref() {
@@ -468,10 +479,6 @@ impl Server {
             .await
             .map_err(|e| ToolFail::Tool(format!("core_unavailable: {e:#}")))?;
         let client = Arc::new(client);
-        if let Ok(result) = client.request(RequestBody::ListSessions).await {
-            let alive: HashSet<u32> = parse_sessions(&result).iter().map(|s| s.id).collect();
-            self.prune_states(&alive);
-        }
         *guard = Some(Arc::clone(&client));
         Ok(client)
     }
@@ -482,16 +489,6 @@ impl Server {
         if guard.as_ref().is_some_and(|c| Arc::ptr_eq(c, dead)) {
             *guard = None;
         }
-    }
-
-    /* 通过 list_sessions 解析会话，同时拿到状态；顺带清理已消失会话的偏移 */
-    async fn resolve(&self, client: &CoreClient, key: &str) -> Result<(u32, String), ToolFail> {
-        let result = client.request(RequestBody::ListSessions).await?;
-        let list = parse_sessions(&result);
-        self.prune_states(&list.iter().map(|s| s.id).collect());
-        pick_session(&list, key)
-            .map(|s| (s.id, s.state.clone()))
-            .ok_or_else(|| ToolFail::Tool(format!("not_found: no session {key:?}")))
     }
 
     async fn execute(&self, call: &ToolCall) -> Result<String, ToolFail> {
@@ -531,13 +528,15 @@ impl Server {
                 ))
             }
             ToolCall::Close { session } => {
-                let (id, _) = self.resolve(client, session).await?;
+                let list = list_sessions(client).await?;
+                let session = resolve_session(&list, session)?;
+                let id = session.id;
                 client
                     .request(RequestBody::CloseSession {
                         session: id.to_string(),
                     })
                     .await?;
-                lock(&self.reads).remove(&id);
+                self.reads.lock().await.remove(&session.read_key(client));
                 Ok(format!("已关闭会话 {id}"))
             }
             ToolCall::Write { session, data } => {
@@ -597,13 +596,24 @@ impl Server {
         timeout_ms: u64,
         max_bytes: usize,
     ) -> Result<String, ToolFail> {
-        let (id, mut state) = self.resolve(client, session).await?;
+        let (id, mut state, read_state) = {
+            /* 列出会话和更新缓存一起排队，避免较早的列表应答清掉较新的读进度。 */
+            let mut reads = self.reads.lock().await;
+            let list = list_sessions(client).await?;
+            let alive: HashSet<_> = list.iter().map(|s| s.read_key(client)).collect();
+            reads.retain(|key, _| alive.contains(key));
+            let session = resolve_session(&list, session)?;
+            let progress = reads
+                .entry(session.read_key(client))
+                .or_insert_with(|| Arc::new(Mutex::new(ReadState::new())));
+            (session.id, session.state.clone(), Arc::clone(progress))
+        };
         /* 整个 wait + read_history + 更新偏移期间持锁，同一会话的并发 read 才不会重复或乱序返回数据 */
-        let read_state = self.read_state(id);
         let mut st = read_state.lock().await;
         let key = id.to_string();
 
         let mut wait_reason = None;
+        let mut history = None;
         if let Some(cond) = wait {
             let outcome = client
                 .request(RequestBody::Wait {
@@ -611,28 +621,38 @@ impl Server {
                     since: st.offset,
                     cond: cond.clone(),
                     timeout_ms,
+                    read_max: Some(max_bytes),
                 })
                 .await?;
             wait_reason = outcome["reason"].as_str().map(str::to_string);
             if wait_reason.as_deref() == Some("exited") {
                 state = "exited".to_string();
+            } else if let Some(current) = outcome["state"].as_str() {
+                state = current.to_string();
             }
+            history = outcome.get("history").cloned();
         }
 
-        let history = client
-            .request(RequestBody::ReadHistory {
-                session: key,
-                since: st.offset,
-                max: Some(max_bytes),
-            })
-            .await?;
+        let history = match history {
+            Some(history) => history,
+            /* 未等待或旧版 core 未返回随附历史时，继续使用 read_history。 */
+            None => {
+                client
+                    .request(RequestBody::ReadHistory {
+                        session: key,
+                        since: st.offset,
+                        max: Some(max_bytes),
+                    })
+                    .await?
+            }
+        };
         let data = STANDARD
             .decode(history["data"].as_str().unwrap_or(""))
             .map_err(|e| ToolFail::Tool(format!("io: bad history data: {e}")))?;
         let next = history["next"].as_u64().unwrap_or(st.offset);
         let truncated = history["truncated"].as_bool().unwrap_or(false);
-        /* 数据没填满 max 说明已读到末尾；此时会话若已结束，残留的半个字符不会再被补全 */
-        let flush = state == "exited" && data.len() < max_bytes;
+        /* 历史只会裁掉头部。会话结束后，末尾的半个字符不会再被补全。 */
+        let flush = state == "exited";
         let text = st.apply(&data, next, truncated, flush);
 
         let footer = json!({"next": next, "truncated": truncated, "wait_reason": wait_reason, "state": state});
@@ -786,8 +806,8 @@ enum Action {
     Reply(Value),
     /* 通知或客户端发来的应答，不需要回复 */
     Silent,
-    /* tools/call 要访问 core，交给独立任务 */
-    ToolCall { id: Value, params: Value },
+    /* 已校验的 tools/call 要异步访问 core。 */
+    ToolCall { id: Value, call: ToolCall },
 }
 
 /**
@@ -823,25 +843,20 @@ fn dispatch(line: &str) -> Action {
         "initialize" => Action::Reply(rpc_ok(&id, initialize_result(&params))),
         "ping" => Action::Reply(rpc_ok(&id, json!({}))),
         "tools/list" => Action::Reply(rpc_ok(&id, json!({ "tools": tool_definitions() }))),
-        "tools/call" => Action::ToolCall { id, params },
+        "tools/call" => match ToolCall::from_params(&params) {
+            Ok(call) => Action::ToolCall { id, call },
+            Err(error) => Action::Reply(tool_reply(&id, Err(error))),
+        },
         other => Action::Reply(rpc_error(&id, METHOD_NOT_FOUND, &format!("method not found: {other}"))),
     }
 }
 
-/* 执行一次 tools/call 并构造应答 */
-async fn handle_tool_call(server: &Server, id: Value, params: Value) -> Value {
-    /* 先解析再连接：参数有误或工具名未知时不应该白白拉起 core */
-    let call = match ToolCall::from_params(&params) {
-        Ok(call) => call,
-        Err(ToolFail::Params(message)) => return rpc_error(&id, INVALID_PARAMS, &message),
-        Err(ToolFail::Tool(message)) => return rpc_ok(&id, tool_result(&message, true)),
-        Err(ToolFail::Client(e)) => return rpc_ok(&id, tool_result(&e.to_string(), true)),
-    };
-    match server.execute(&call).await {
-        Ok(text) => rpc_ok(&id, tool_result(&text, false)),
-        Err(ToolFail::Params(message)) => rpc_error(&id, INVALID_PARAMS, &message),
-        Err(ToolFail::Tool(message)) => rpc_ok(&id, tool_result(&message, true)),
-        Err(ToolFail::Client(e)) => rpc_ok(&id, tool_result(&e.to_string(), true)),
+fn tool_reply(id: &Value, result: Result<String, ToolFail>) -> Value {
+    match result {
+        Ok(text) => rpc_ok(id, tool_result(&text, false)),
+        Err(ToolFail::Params(message)) => rpc_error(id, INVALID_PARAMS, &message),
+        Err(ToolFail::Tool(message)) => rpc_ok(id, tool_result(&message, true)),
+        Err(ToolFail::Client(e)) => rpc_ok(id, tool_result(&e.to_string(), true)),
     }
 }
 
@@ -866,6 +881,19 @@ pub async fn run(name: String) -> anyhow::Result<()> {
         }
     });
 
+    /* stdin 顺序入队，由同一个任务逐条写入。等待输出的 read 仍可并行执行。 */
+    let (write_tx, mut write_rx) = mpsc::unbounded_channel::<(Value, ToolCall)>();
+    let write_worker = {
+        let server = Arc::clone(&server);
+        let out = out_tx.clone();
+        tokio::spawn(async move {
+            while let Some((id, call)) = write_rx.recv().await {
+                let reply = tool_reply(&id, server.execute(&call).await);
+                let _ = out.send(reply.to_string());
+            }
+        })
+    };
+
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut tasks: JoinSet<()> = JoinSet::new();
     loop {
@@ -887,11 +915,17 @@ pub async fn run(name: String) -> anyhow::Result<()> {
                 let _ = out_tx.send(reply.to_string());
             }
             Action::Silent => {}
-            Action::ToolCall { id, params } => {
+            Action::ToolCall {
+                id,
+                call: call @ ToolCall::Write { .. },
+            } => {
+                let _ = write_tx.send((id, call));
+            }
+            Action::ToolCall { id, call } => {
                 let server = Arc::clone(&server);
                 let out = out_tx.clone();
                 tasks.spawn(async move {
-                    let reply = handle_tool_call(&server, id, params).await;
+                    let reply = tool_reply(&id, server.execute(&call).await);
                     let _ = out.send(reply.to_string());
                 });
             }
@@ -900,7 +934,9 @@ pub async fn run(name: String) -> anyhow::Result<()> {
 
     /* stdin 已关闭，没人等应答了：取消在途调用，关闭连接，让写任务把已排队的行写完 */
     tasks.abort_all();
+    write_worker.abort();
     while tasks.join_next().await.is_some() {}
+    let _ = write_worker.await;
     drop(out_tx);
     let _ = writer.await;
     let client = server.conn.lock().await.take();
@@ -1053,11 +1089,13 @@ mod tests {
                 id: 1,
                 name: "2".into(),
                 state: "running".into(),
+                created_ms: None,
             },
             SessionBrief {
                 id: 2,
                 name: "b".into(),
                 state: "running".into(),
+                created_ms: None,
             },
         ];
         assert_eq!(pick_session(&list, "2").unwrap().id, 2);
@@ -1092,8 +1130,11 @@ mod tests {
         assert_eq!(garbage["error"]["code"], -32700);
         assert!(garbage["id"].is_null());
         assert!(matches!(
-            dispatch(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{}}"#),
-            Action::ToolCall { .. }
+            dispatch(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_sessions"}}"#),
+            Action::ToolCall {
+                call: ToolCall::ListSessions,
+                ..
+            }
         ));
     }
 

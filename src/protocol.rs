@@ -227,6 +227,8 @@ pub enum RequestBody {
         since: u64,
         cond: WaitCond,
         timeout_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read_max: Option<usize>,
     },
     ListSerialPorts,
     ExportLog {
@@ -658,11 +660,13 @@ mod tests {
                 since,
                 cond: WaitCond::Regex { pattern },
                 timeout_ms,
+                read_max,
             } => {
                 assert_eq!(session, "t1");
                 assert_eq!(since, 0);
                 assert_eq!(pattern, "ok");
                 assert_eq!(timeout_ms, 1000);
+                assert_eq!(read_max, None);
             }
             other => panic!("unexpected body {other:?}"),
         }

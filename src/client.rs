@@ -149,6 +149,7 @@ enum Attempt {
 /* 与 core 的一条连接 */
 pub struct CoreClient {
     conn_id: u64,
+    server_pid: u32,
     next_id: AtomicU64,
     shared: Arc<Shared>,
     out: mpsc::UnboundedSender<Message>,
@@ -270,6 +271,7 @@ impl CoreClient {
         let writer = tokio::spawn(writer_loop(sink, out_rx, Arc::clone(&shared)));
         CoreClient {
             conn_id: welcome.conn_id,
+            server_pid: welcome.server_pid,
             next_id: AtomicU64::new(1),
             shared,
             out,
@@ -327,6 +329,11 @@ impl CoreClient {
      */
     pub fn conn_id(&self) -> u64 {
         self.conn_id
+    }
+
+    /* 同一个会话编号可在不同 core 进程中重复出现。 */
+    pub(crate) fn server_pid(&self) -> u32 {
+        self.server_pid
     }
 
     /**

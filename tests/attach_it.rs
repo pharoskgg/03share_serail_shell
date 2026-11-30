@@ -27,6 +27,7 @@ use tokio::time::{sleep, timeout};
 use common::{create_terminal, start_server, stop_server, write_body, Client};
 use sharecore::cli::attach::{run_attach, AttachEnd, InputEvent};
 use sharecore::client::{hello_for, CoreClient};
+use sharecore::log::{Direction, LogLine};
 use sharecore::permission::Role;
 
 /* 单个测试的总时限 */
@@ -324,15 +325,25 @@ async fn attach_batches_queued_keys_into_one_write() {
         let (end, ()) = tokio::join!(run, driver);
         assert_eq!(end.unwrap(), AttachEnd::Detached);
 
-        /* 文本导出里每个 Write 请求占一行：整串完整出现在同一行，说明它是一次请求而不是 200 次 */
-        let log = export_text(&mut other, "m1").await;
-        let lines: Vec<&str> = log.lines().filter(|l| l.contains("human:attacher")).collect();
-        assert!(lines.iter().any(|l| l.ends_with(&text)), "{log}");
-        assert!(
-            lines.len() < 20,
-            "expected few write requests, got {}: {log}",
-            lines.len()
-        );
+        /* 文本导出会合并同一来源的输入，必须用原始记录验证实际写入次数。 */
+        let raw = other
+            .ok(json!({"type": "export_log", "session": "m1", "format": "raw"}))
+            .await;
+        let writes: Vec<Vec<u8>> = raw["content"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .filter_map(|line| match serde_json::from_str::<LogLine>(line).unwrap() {
+                LogLine::Data {
+                    dir: Direction::In,
+                    source,
+                    data,
+                    ..
+                } if source == "human:attacher" => Some(data),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes, [text.into_bytes()]);
 
         other.ok(json!({"type": "close_session", "session": "m1"})).await;
         client.close().await;

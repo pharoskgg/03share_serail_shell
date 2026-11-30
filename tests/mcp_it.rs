@@ -267,6 +267,142 @@ fn mcp_end_to_end() {
 }
 
 #[test]
+fn mcp_writes_follow_stdin_order() {
+    let home = TestHome::new();
+    let mut mcp = Mcp::spawn(home.path());
+    mcp.tool_ok(
+        "open_session",
+        json!({"kind": "terminal", "name": "ordered", "params": {"program": SHELL}}),
+    );
+
+    /* 一次送入整批请求，模拟客户端并发写入，不等待上一条应答。 */
+    let count = 48;
+    let batch: Vec<String> = (0..count)
+        .map(|i| {
+            json!({"jsonrpc": "2.0", "id": 100 + i, "method": "tools/call", "params": {
+                "name": "write", "arguments": {"session": "ordered", "text": format!("{i:02},")}
+            }})
+            .to_string()
+        })
+        .collect();
+    mcp.send_raw(&batch.join("\n"));
+    for _ in 0..count {
+        let reply = mcp.recv();
+        assert_eq!(reply["result"]["isError"], Value::Null, "{reply}");
+        assert_eq!(reply["error"], Value::Null, "{reply}");
+    }
+
+    let raw = mcp.tool_ok("export_log", json!({"session": "ordered", "format": "raw"}));
+    let writes: Vec<Vec<u8>> = raw
+        .lines()
+        .filter_map(
+            |line| match serde_json::from_str::<sharecore::log::LogLine>(line).unwrap() {
+                sharecore::log::LogLine::Data {
+                    dir: sharecore::log::Direction::In,
+                    source,
+                    data,
+                    ..
+                } if source == "ai:claude" => Some(data),
+                _ => None,
+            },
+        )
+        .collect();
+    let expected: Vec<Vec<u8>> = (0..count).map(|i| format!("{i:02},").into_bytes()).collect();
+    assert_eq!(writes, expected);
+    /* 自动拉起的 core 仍有活会话，此时 MCP 退出也必须让 stdout 的读端收到 EOF。 */
+    mcp.finish();
+    assert!(matches!(
+        mcp.lines.recv_timeout(EXIT_LIMIT),
+        Err(RecvTimeoutError::Disconnected)
+    ));
+    assert!(home.ok(&["ls"]).contains("ordered"));
+    home.ok(&["kill", "ordered"]);
+    assert!(home.wait_core_gone());
+}
+
+#[test]
+fn mcp_read_starts_over_when_core_reuses_session_id() {
+    let home = TestHome::new();
+    let mut mcp = Mcp::spawn(home.path());
+    mcp.tool_ok(
+        "open_session",
+        json!({"kind": "terminal", "name": "old", "params": {"program": SHELL}}),
+    );
+    let old_command = format!("echo {} && {}", "x".repeat(512), echo_command("old", "_marker"));
+    mcp.tool_ok("write", json!({"session": 1, "text": old_command, "enter": true}));
+    let old = mcp.tool_ok(
+        "read",
+        json!({"session": 1, "wait": {"type": "regex", "pattern": "old_marker"}, "timeout_ms": 5_000}),
+    );
+    assert!(old.contains("old_marker"), "{old}");
+    let footer: Value = serde_json::from_str(old.lines().last().unwrap()).unwrap();
+    assert!(footer["next"].as_u64().unwrap() >= 512, "{old}");
+
+    /* 由另一客户端关闭旧会话，保留 MCP 进程及其读取进度。 */
+    home.ok(&["kill", "old"]);
+    assert!(home.wait_core_gone());
+    home.ok(&["new", "terminal", "--name", "fresh", "--program", SHELL]);
+    let list: Value = serde_json::from_str(&home.ok(&["ls", "--json"])).unwrap();
+    assert_eq!(list[0]["id"], 1);
+
+    /* 用只读调用触发自动重连，再通过新连接写入标记。 */
+    let probe = mcp.tool_ok("list_sessions", json!({}));
+    assert!(probe.contains("fresh"), "{probe}");
+    mcp.tool_ok(
+        "write",
+        json!({"session": 1, "text": echo_command("fresh", "_marker"), "enter": true}),
+    );
+    let fresh = mcp.tool_ok(
+        "read",
+        json!({"session": 1, "wait": {"type": "regex", "pattern": "fresh_marker"}, "timeout_ms": 5_000}),
+    );
+    assert!(fresh.contains("fresh_marker"), "{fresh}");
+
+    mcp.tool_ok("close_session", json!({"session": "fresh"}));
+    mcp.finish();
+    assert!(home.wait_core_gone());
+}
+
+#[test]
+fn mcp_wait_returns_output_when_last_session_exits() {
+    let home = TestHome::new();
+    let mut mcp = Mcp::spawn(home.path());
+    mcp.tool_ok(
+        "open_session",
+        json!({"kind":"terminal", "name":"ending", "params":{"program":SHELL}}),
+    );
+    mcp.send_raw(
+        &json!({"jsonrpc":"2.0", "id":50, "method":"tools/call", "params":{
+            "name":"read", "arguments":{"session":"ending", "wait":{"type":"regex", "pattern":"never_match_729"}, "timeout_ms":10_000}
+        }})
+        .to_string(),
+    );
+    /* 给 core 时间登记等待，然后由同一个 MCP 进程写入退出命令。 */
+    assert!(mcp.recv_within(Duration::from_millis(200)).is_none());
+    let command = format!("{} && exit", echo_command("final", "_output"));
+    mcp.send_raw(
+        &json!({"jsonrpc":"2.0", "id":51, "method":"tools/call", "params":{
+            "name":"write", "arguments":{"session":"ending", "text":command, "enter":true}
+        }})
+        .to_string(),
+    );
+    let mut replies = [mcp.recv(), mcp.recv()];
+    replies.sort_unstable_by_key(|v| v["id"].as_u64().unwrap());
+    let [read, write] = replies;
+    assert_eq!(write["id"], 51);
+    assert_eq!(write["result"]["isError"], Value::Null, "{write}");
+    assert_eq!(read["id"], 50);
+    assert_eq!(read["result"]["isError"], Value::Null, "{read}");
+    let text = read["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("final_output"), "{text}");
+    let footer: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    assert_eq!(footer["wait_reason"], "exited");
+    assert_eq!(footer["state"], "exited");
+    mcp.finish();
+    assert!(home.wait_core_gone());
+}
+
+#[test]
 fn mcp_errors() {
     let home = TestHome::new();
     let mut mcp = Mcp::spawn(home.path());

@@ -381,6 +381,13 @@ impl Session {
         lock(&self.dist).history.read_since(since, max)
     }
 
+    /* 历史与状态在同一把锁下读取，防止并发退出时把尚未读到的尾部算作已结束。 */
+    pub(crate) fn read_with_state(&self, since: u64, max: usize) -> (HistoryRead, SessionState) {
+        let d = lock(&self.dist);
+        let state = if d.closed { SessionState::Exited } else { d.state };
+        (d.history.read_since(since, max), state)
+    }
+
     /**
      * @brief  等待条件满足、会话结束或超时
      * @param[in] since    起始偏移，CommandDone 与 Regex 只看它之后的输出
