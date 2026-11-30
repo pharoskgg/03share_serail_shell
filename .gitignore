@@ -9,3 +9,10 @@
 
 # Rust 构建产物
 /target/
+
+# VS Code 扩展构建产物
+/vscode-extension/node_modules/
+/vscode-extension/dist/
+/vscode-extension/bin/
+/vscode-extension/*.vsix
+/artifacts/

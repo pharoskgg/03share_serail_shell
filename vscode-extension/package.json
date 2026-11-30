@@ -1,0 +1,52 @@
+{
+  "name": "sharecore-vscode",
+  "displayName": "ShareCore 会话",
+  "description": "在 VS Code 中接入共享终端和串口会话",
+  "version": "0.1.0",
+  "publisher": "sharecore",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "extensionKind": [
+    "ui"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onView:sharecore.sessions",
+    "onCommand:sharecore.refreshSessions"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "sharecore.refreshSessions",
+        "title": "ShareCore: 刷新会话"
+      }
+    ],
+    "views": {
+      "explorer": [
+        {
+          "id": "sharecore.sessions",
+          "name": "ShareCore 会话"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "vsce package"
+  },
+  "dependencies": {
+    "ws": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/vscode": "^1.146.0",
+    "@types/ws": "^8.18.2",
+    "@vscode/vsce": "^4.1.1",
+    "typescript": "^7.0.2"
+  }
+}
