@@ -10,6 +10,7 @@
  *  :----       |:----   |:----               |:------
  *  2026/11/30  |V1.0.0  |Claude Code         |create
  *  2026/11/30  |V1.1.0  |Claude Code         |新增 attach 子命令
+ *  2026/11/30  |V1.2.0  |Claude Code         |新增 mcp 子命令
  * @warning
  */
 
@@ -80,6 +81,12 @@ pub enum Command {
     /* 列出串口 */
     #[command(about = "列出本机串口")]
     Ports,
+    /* 由 Claude Code 等 MCP 客户端拉起，stdin/stdout 上走 JSON-RPC，不要在终端里手动运行 */
+    #[command(about = "运行 MCP 服务(stdio)，把会话操作暴露给 AI")]
+    Mcp {
+        #[arg(long, default_value = "claude", help = "AI 的客户端名，日志里记为 ai:<name>")]
+        name: String,
+    },
 }
 
 /* new 的会话类型 */
@@ -202,6 +209,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Export { target, format, output } => commands::export(&target, format.into(), output.as_deref()).await,
         Command::Logs => commands::logs(),
         Command::Ports => commands::ports(),
+        Command::Mcp { name } => crate::mcp::run(name).await,
     }
 }
 
@@ -264,6 +272,14 @@ mod tests {
             }
         ));
         assert!(Cli::try_parse_from(["sharecore", "attach"]).is_err());
+    }
+
+    #[test]
+    fn parses_mcp_name_with_default() {
+        let cli = Cli::try_parse_from(["sharecore", "mcp"]).unwrap();
+        assert!(matches!(cli.command, Command::Mcp { ref name } if name == "claude"));
+        let cli = Cli::try_parse_from(["sharecore", "mcp", "--name", "bot"]).unwrap();
+        assert!(matches!(cli.command, Command::Mcp { ref name } if name == "bot"));
     }
 
     #[test]

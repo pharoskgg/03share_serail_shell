@@ -9,6 +9,7 @@
  *  date        |version |author              |message
  *  :----       |:----   |:----               |:------
  *  2026/11/30  |V1.0.0  |Claude Code         |create
+ *  2026/11/30  |V1.1.0  |Claude Code         |TestHome 等 CLI 测试辅助从 cli_it 移入，供 mcp_it 共用
  * @warning
  */
 
@@ -16,8 +17,10 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::path::Path;
-use std::time::Duration;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -316,4 +319,142 @@ impl Client {
             self.pump().await;
         }
     }
+}
+
+/* 单次 CLI 调用的时限，超时则杀掉子进程并让测试失败 */
+pub const CLI_LIMIT: Duration = Duration::from_secs(15);
+/* core 在最后一个会话关闭后应当退出的时限 */
+pub const EXIT_LIMIT: Duration = Duration::from_secs(5);
+
+/* 一次 CLI 调用的结果 */
+pub struct Out {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/* 每个测试独立的 home；Drop 时兜底清理，保证任何失败路径都不会遗留 core 进程 */
+pub struct TestHome {
+    dir: tempfile::TempDir,
+}
+
+impl TestHome {
+    pub fn new() -> TestHome {
+        TestHome {
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub fn core_json(&self) -> PathBuf {
+        self.path().join("run").join("core.json")
+    }
+
+    pub fn cli(&self, args: &[&str]) -> Out {
+        run_cli(self.path(), args)
+    }
+
+    /* 断言 CLI 成功并返回 stdout */
+    pub fn ok(&self, args: &[&str]) -> String {
+        let out = self.cli(args);
+        assert_eq!(
+            out.code,
+            Some(0),
+            "args {args:?}\nstdout: {}\nstderr: {}",
+            out.stdout,
+            out.stderr
+        );
+        out.stdout
+    }
+
+    /* 等 core.json 消失，即 core 已经空闲退出 */
+    pub fn wait_core_gone(&self) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < EXIT_LIMIT {
+            if !self.core_json().exists() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        !self.core_json().exists()
+    }
+}
+
+impl Drop for TestHome {
+    fn drop(&mut self) {
+        if !self.core_json().exists() {
+            return;
+        }
+        /* 测试中途失败：关掉所有会话让 core 空闲退出，仍不退出就按 pid 强杀 */
+        let out = run_cli_lenient(self.path(), &["ls", "--json"]);
+        if let Ok(Value::Array(list)) = serde_json::from_str::<Value>(&out) {
+            for item in list {
+                if let Some(id) = item["id"].as_u64() {
+                    let _ = run_cli_lenient(self.path(), &["kill", &id.to_string()]);
+                }
+            }
+        }
+        if self.wait_core_gone() {
+            return;
+        }
+        if let Some(pid) = fs::read_to_string(self.core_json())
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|v| v["pid"].as_u64())
+        {
+            kill_pid(pid);
+        }
+    }
+}
+
+fn kill_pid(pid: u64) {
+    #[cfg(windows)]
+    let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).output();
+    #[cfg(unix)]
+    let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
+}
+
+/* 输出重定向到临时文件而不是管道：自动拉起的 core 即使意外继承了句柄，也不会让读管道的一方等不到 EOF */
+pub fn run_cli(home: &Path, args: &[&str]) -> Out {
+    let out_path = home.join(format!("out-{}.txt", unique()));
+    let err_path = home.join(format!("err-{}.txt", unique()));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sharecore"))
+        .args(args)
+        .env("SHARECORE_HOME", home)
+        .stdin(Stdio::null())
+        .stdout(File::create(&out_path).unwrap())
+        .stderr(File::create(&err_path).unwrap())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > CLI_LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("cli {args:?} timed out");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Out {
+        code: status.code(),
+        stdout: String::from_utf8_lossy(&fs::read(&out_path).unwrap()).into_owned(),
+        stderr: String::from_utf8_lossy(&fs::read(&err_path).unwrap()).into_owned(),
+    }
+}
+
+/* Drop 里用，失败时不 panic */
+fn run_cli_lenient(home: &Path, args: &[&str]) -> String {
+    std::panic::catch_unwind(|| run_cli(home, args).stdout).unwrap_or_default()
+}
+
+fn unique() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    N.fetch_add(1, Ordering::Relaxed)
 }
