@@ -9,9 +9,11 @@
  *  date        |version |author              |message
  *  :----       |:----   |:----               |:------
  *  2026/11/30  |V1.0.0  |Claude Code         |create
+ *  2026/11/30  |V1.1.0  |Claude Code         |新增 attach 子命令
  * @warning
  */
 
+pub mod attach;
 pub mod commands;
 
 use std::path::PathBuf;
@@ -51,6 +53,16 @@ pub enum Command {
     Kill {
         #[arg(help = "会话 id 或名字")]
         session: String,
+    },
+    /* 把当前终端接到会话上，类似 tmux attach */
+    #[command(about = "接入会话：实时查看并输入，Ctrl+] 再按 d 脱离")]
+    Attach {
+        #[arg(help = "会话 id 或名字")]
+        session: String,
+        #[arg(short = 'r', long, help = "只读：只看不写")]
+        readonly: bool,
+        #[arg(long, help = "客户端名，缺省为本机用户名")]
+        name: Option<String>,
     },
     /* 导出日志；参数是已存在的文件时直接读文件，不需要 core */
     #[command(about = "导出会话日志")]
@@ -182,6 +194,11 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::New { kind } => commands::new_session(kind).await,
         Command::Ls { json } => commands::ls(json).await,
         Command::Kill { session } => commands::kill(&session).await,
+        Command::Attach {
+            session,
+            readonly,
+            name,
+        } => attach::attach_cmd(session, readonly, name).await,
         Command::Export { target, format, output } => commands::export(&target, format.into(), output.as_deref()).await,
         Command::Logs => commands::logs(),
         Command::Ports => commands::ports(),
@@ -220,6 +237,33 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_attach_options() {
+        let cli = Cli::try_parse_from(["sharecore", "attach", "m1", "-r", "--name", "bob"]).unwrap();
+        match cli.command {
+            Command::Attach {
+                session,
+                readonly,
+                name,
+            } => {
+                assert_eq!(session, "m1");
+                assert!(readonly);
+                assert_eq!(name.as_deref(), Some("bob"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["sharecore", "attach", "3"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Attach {
+                readonly: false,
+                name: None,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["sharecore", "attach"]).is_err());
     }
 
     #[test]
