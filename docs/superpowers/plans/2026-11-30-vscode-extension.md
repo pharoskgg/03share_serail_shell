@@ -149,14 +149,14 @@
 - 提供 `open(dimensions)`、`close()`、`handleInput(data)`、`setDimensions(dimensions)`。
 - Terminal 标题为 `ShareCore: <会话名>`，显示于 VS Code Terminal 面板。
 
-- [ ] **步骤 1：** 创建 Pseudoterminal；订阅会话，保存返回的 `sub` id，并仅处理与该终端对应的帧。
-- [ ] **步骤 2：** 快照帧前写入 `\x1b[H\x1b[2J` 清屏序列；使用持续的 `TextDecoder("utf-8")` 将快照/回放/输出字节增量解码后发给 `onDidWrite`，避免多字节字符被帧切分时损坏。
-- [ ] **步骤 3：** 将 `handleInput` 的 UTF-8 字节经 `write` 请求发给 core；串口/终端由同一输入通路处理。`input_disabled` 等写入错误显示为中文提示，不结束 attach。
-- [ ] **步骤 4：** 初始尺寸和尺寸变化调用 `resize`；串口会话忽略尺寸变化。
-- [ ] **步骤 5：** 收到 `paused` 时调用 `continue`，等新快照/回放后恢复显示；连接事件异常时在终端内显示中文状态提示。
-- [ ] **步骤 6：** Terminal dispose 时 unsubscribe 并释放本地资源；不得调用 `close_session`。退出/关闭 core 会话事件只关闭对应 Terminal。
-- [ ] **步骤 7：** 运行 `npm run compile`；预期 Pseudoterminal 与会话命令编译成功。
-- [ ] **步骤 8：** 提交 attach 实现，提交说明：`feat: 在 VS Code Terminal 中 attach 会话`。
+- [x] **步骤 1：** 创建 Pseudoterminal；订阅会话，保存返回的 `sub` id，并仅处理与该终端对应的帧。
+- [x] **步骤 2：** 快照帧前写入 `\x1b[H\x1b[2J` 清屏序列；使用持续的 `TextDecoder("utf-8")` 将快照/回放/输出字节增量解码后发给 `onDidWrite`，避免多字节字符被帧切分时损坏。
+- [x] **步骤 3：** 将 `handleInput` 的 UTF-8 字节经 `write` 请求发给 core；串口/终端由同一输入通路处理。`input_disabled` 等写入错误显示为中文提示，不结束 attach。
+- [x] **步骤 4：** 初始尺寸和尺寸变化调用 `resize`；串口会话忽略尺寸变化。
+- [x] **步骤 5：** 收到 `paused` 时调用 `continue`，等新快照/回放后恢复显示；连接事件异常时在终端内显示中文状态提示。
+- [x] **步骤 6：** Terminal dispose 时 unsubscribe 并释放本地资源；不得调用 `close_session`。退出/关闭 core 会话事件只关闭对应 Terminal。
+- [x] **步骤 7：** 运行 `npm run compile`；预期 Pseudoterminal 与会话命令编译成功。
+- [x] **步骤 8：** 提交 attach 实现，提交说明：`feat: 在 VS Code Terminal 中 attach 会话`。
 
 ### Task 5：实现新建终端和串口会话流程
 

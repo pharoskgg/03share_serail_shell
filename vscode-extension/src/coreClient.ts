@@ -67,6 +67,7 @@ function errorMessage(error: unknown): string {
 export class CoreClient implements vscode.Disposable {
   private readonly eventEmitter = new vscode.EventEmitter<CoreEvent>();
   private readonly frameEmitter = new vscode.EventEmitter<CoreFrame>();
+  private readonly disconnectEmitter = new vscode.EventEmitter<void>();
   private readonly pending = new Map<number, PendingRequest>();
   private socket: WebSocket | undefined;
   private connecting: Promise<void> | undefined;
@@ -76,6 +77,11 @@ export class CoreClient implements vscode.Disposable {
 
   readonly onDidEvent = this.eventEmitter.event;
   readonly onDidFrame = this.frameEmitter.event;
+  readonly onDidDisconnect = this.disconnectEmitter.event;
+
+  get isConnected(): boolean {
+    return this.socket?.readyState === WebSocket.OPEN;
+  }
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -178,6 +184,7 @@ export class CoreClient implements vscode.Disposable {
     this.rejectPending(new Error("ShareCore 客户端已关闭。"));
     this.eventEmitter.dispose();
     this.frameEmitter.dispose();
+    this.disconnectEmitter.dispose();
   }
 
   private async connectInternal(): Promise<void> {
@@ -455,6 +462,9 @@ export class CoreClient implements vscode.Disposable {
     this.output.appendLine(`sharecore 连接已关闭（${code}）：${reason.toString("utf8")}`);
     this.socket = undefined;
     this.rejectPending(new Error("ShareCore 连接已关闭。"));
+    if (!this.disposed) {
+      this.disconnectEmitter.fire();
+    }
   };
 
   private readonly onSocketError = (error: Error): void => {

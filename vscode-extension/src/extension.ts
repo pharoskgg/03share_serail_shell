@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { CoreClient } from "./coreClient";
 import { pickSession, sessionFromArgument, SessionTreeProvider } from "./sessionProvider";
+import { SharedSessionTerminal } from "./sessionTerminal";
 
 let sharedClient: CoreClient | undefined;
 
@@ -51,6 +52,23 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   );
 
+  const openTerminalCommand = vscode.commands.registerCommand(
+    "sharecore.openSessionTerminal",
+    async (argument?: unknown, readonly = false) => {
+      const session = sessionFromArgument(argument, provider);
+      if (!session) {
+        await vscode.window.showErrorMessage("无法打开会话终端：会话信息无效或已过期。");
+        return;
+      }
+
+      const terminal = vscode.window.createTerminal({
+        name: `ShareCore: ${session.name}`,
+        pty: new SharedSessionTerminal(client, session, readonly),
+      });
+      terminal.show(true);
+    },
+  );
+
   const closeCommand = vscode.commands.registerCommand(
     "sharecore.closeSession",
     async (argument?: unknown) => {
@@ -91,6 +109,7 @@ export function activate(context: vscode.ExtensionContext): void {
     treeView,
     refreshCommand,
     attachCommand,
+    openTerminalCommand,
     closeCommand,
   );
 }
