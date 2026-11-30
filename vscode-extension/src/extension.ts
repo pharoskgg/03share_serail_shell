@@ -6,6 +6,7 @@ import { createSerialSession, createTerminalSession, sessionCreationError } from
 import { SharedSessionTerminal } from "./sessionTerminal";
 
 let sharedClient: CoreClient | undefined;
+const terminalPtys = new Set<SharedSessionTerminal>();
 
 async function pickWorkspaceFolder(): Promise<vscode.WorkspaceFolder | undefined> {
   const folders = vscode.workspace.workspaceFolders;
@@ -79,9 +80,13 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
 
+      let pty: SharedSessionTerminal;
+      const terminalClient = new CoreClient(context, output);
+      pty = new SharedSessionTerminal(terminalClient, session, readonly, () => terminalPtys.delete(pty));
+      terminalPtys.add(pty);
       const terminal = vscode.window.createTerminal({
         name: `ShareCore: ${session.name}`,
-        pty: new SharedSessionTerminal(client, session, readonly),
+        pty,
       });
       terminal.show(true);
     },
@@ -209,6 +214,9 @@ export function activate(context: vscode.ExtensionContext): void {
 }
 
 export async function deactivate(): Promise<void> {
+  const terminals = Array.from(terminalPtys);
+  terminalPtys.clear();
+  await Promise.all(terminals.map((terminal) => terminal.dispose()));
   const client = sharedClient;
   sharedClient = undefined;
   await client?.dispose();

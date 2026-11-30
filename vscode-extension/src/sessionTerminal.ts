@@ -19,7 +19,7 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export class SharedSessionTerminal implements vscode.Pseudoterminal {
+export class SharedSessionTerminal implements vscode.Pseudoterminal, vscode.Disposable {
   private readonly writeEmitter = new vscode.EventEmitter<string>();
   private readonly closeEmitter = new vscode.EventEmitter<void>();
   private readonly subscriptions: vscode.Disposable[];
@@ -34,6 +34,7 @@ export class SharedSessionTerminal implements vscode.Pseudoterminal {
   private reconnecting = false;
   private subscribing = false;
   private inputDisabledNoticeShown = false;
+  private clientRelease: Promise<void> | undefined;
 
   readonly onDidWrite = this.writeEmitter.event;
   readonly onDidClose = this.closeEmitter.event;
@@ -42,6 +43,7 @@ export class SharedSessionTerminal implements vscode.Pseudoterminal {
     private readonly client: CoreClient,
     readonly session: CoreSession,
     private readonly readonly = false,
+    private readonly onClientDisposed?: () => void,
   ) {
     this.subscriptions = [
       client.onDidFrame((frame) => this.onFrame(frame)),
@@ -63,11 +65,16 @@ export class SharedSessionTerminal implements vscode.Pseudoterminal {
   close(): void {
     if (!this.closed) {
       this.closed = true;
-      this.detachIfConnected();
       this.disposeSubscriptions();
     }
+    void this.releaseClient(false);
     this.writeEmitter.dispose();
     this.closeEmitter.dispose();
+  }
+
+  dispose(): Promise<void> {
+    this.close();
+    return this.clientRelease ?? Promise.resolve();
   }
 
   handleInput(data: string): void {
@@ -148,7 +155,7 @@ export class SharedSessionTerminal implements vscode.Pseudoterminal {
     }
     if (this.closed) {
       if (this.client.isConnected) {
-        void this.client.unsubscribe(String(this.session.id)).catch(() => undefined);
+        await this.client.unsubscribe(String(this.session.id)).catch(() => undefined);
       }
       return;
     }
@@ -368,21 +375,27 @@ export class SharedSessionTerminal implements vscode.Pseudoterminal {
     }
     this.writeNotice(message);
     this.closed = true;
-    if (!sessionEnded) {
-      this.detachIfConnected();
-    } else {
-      this.subId = undefined;
-    }
     this.disposeSubscriptions();
+    void this.releaseClient(sessionEnded);
     this.closeEmitter.fire();
+    this.writeEmitter.dispose();
+    this.closeEmitter.dispose();
   }
 
-  private detachIfConnected(): void {
+  private releaseClient(sessionEnded: boolean): Promise<void> {
+    if (this.clientRelease) {
+      return this.clientRelease;
+    }
     const hadSubscription = this.subId !== undefined;
     this.subId = undefined;
-    if (hadSubscription && this.client.isConnected) {
-      void this.client.unsubscribe(String(this.session.id)).catch(() => undefined);
-    }
+    this.clientRelease = (async () => {
+      if (!sessionEnded && hadSubscription && this.client.isConnected) {
+        await this.client.unsubscribe(String(this.session.id)).catch(() => undefined);
+      }
+      await this.client.dispose();
+      this.onClientDisposed?.();
+    })();
+    return this.clientRelease;
   }
 
   private disposeSubscriptions(): void {
