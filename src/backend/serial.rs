@@ -28,6 +28,8 @@ const DEFAULT_BAUD: u32 = 115200;
 const DEFAULT_DATA_BITS: u8 = 8;
 const DEFAULT_STOP_BITS: u8 = 1;
 const READ_BUF_SIZE: usize = 4096;
+const WRITE_CHUNK_BYTES: usize = 6;
+const WRITE_CHUNK_DELAY_MS: u64 = 10;
 
 /* 读超时是 write 与 close 能插进来的粒度，超时本身不算错误 */
 const READ_TIMEOUT_MS: u64 = 50;
@@ -496,6 +498,8 @@ impl SessionBackend for SerialBackend {
         let mut offset = 0;
         let mut last_progress = Instant::now();
         while offset < data.len() {
+            let chunk_end = ((offset / WRITE_CHUNK_BYTES) + 1) * WRITE_CHUNK_BYTES;
+            let chunk_end = chunk_end.min(data.len());
             /* 每轮只在一次 port.write 期间持锁，读线程可以在两轮之间插进来 */
             let no_progress = {
                 shared.writers_waiting.fetch_add(1, Ordering::AcqRel);
@@ -505,7 +509,7 @@ impl SessionBackend for SerialBackend {
                 let Some(port) = link.port.as_mut() else {
                     return Err(BackendError::Io("disconnected".to_string()));
                 };
-                match port.write(&data[offset..]) {
+                match port.write(&data[offset..chunk_end]) {
                     Ok(n) if n > 0 => {
                         offset += n;
                         last_progress = Instant::now();
@@ -535,6 +539,9 @@ impl SessionBackend for SerialBackend {
                     return Err(BackendError::Io("write stalled".to_string()));
                 }
                 thread::sleep(Duration::from_millis(WRITE_RETRY_PAUSE_MS));
+            } else if offset > 0 && offset % WRITE_CHUNK_BYTES == 0 {
+                /* 完整发送 6 字节后在锁外等待，让设备有时间处理接收缓冲 */
+                thread::sleep(Duration::from_millis(WRITE_CHUNK_DELAY_MS));
             }
             yield_to_readers(shared);
         }

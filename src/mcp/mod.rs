@@ -90,7 +90,9 @@ enum ToolCall {
     },
     Write {
         session: String,
-        data: Vec<u8>,
+        text: Option<String>,
+        data_base64: Option<String>,
+        enter: Option<bool>,
     },
     Read {
         session: String,
@@ -268,9 +270,14 @@ impl ToolCall {
             },
             "write" => {
                 let a: WriteArgs = parse_args(name, args)?;
+                if a.text.is_some() == a.data_base64.is_some() {
+                    return Err(invalid("give exactly one of text/data_base64"));
+                }
                 ToolCall::Write {
-                    data: build_write_data(a.text, a.data_base64, a.enter.unwrap_or(false))?,
                     session: a.session,
+                    text: a.text,
+                    data_base64: a.data_base64,
+                    enter: a.enter,
                 }
             }
             "read" => {
@@ -387,6 +394,7 @@ fn format_read(text: &str, truncated: bool, footer: &Value) -> String {
 struct SessionBrief {
     id: u32,
     name: String,
+    kind: String,
     state: String,
     created_ms: Option<i64>,
 }
@@ -418,6 +426,7 @@ fn parse_sessions(result: &Value) -> Vec<SessionBrief> {
                     Some(SessionBrief {
                         id: u32::try_from(s["id"].as_u64()?).ok()?,
                         name: s["name"].as_str()?.to_string(),
+                        kind: s["kind"].as_str().unwrap_or("unknown").to_string(),
                         state: s["state"].as_str().unwrap_or("unknown").to_string(),
                         created_ms: s["created_ms"].as_i64(),
                     })
@@ -539,10 +548,19 @@ impl Server {
                 self.reads.lock().await.remove(&session.read_key(client));
                 Ok(format!("已关闭会话 {id}"))
             }
-            ToolCall::Write { session, data } => {
+            ToolCall::Write {
+                session,
+                text,
+                data_base64,
+                enter,
+            } => {
+                let sessions = list_sessions(client).await?;
+                let session_info = resolve_session(&sessions, session)?;
+                let append_enter = enter.unwrap_or(session_info.kind == "serial" && text.is_some());
+                let data = build_write_data(text.clone(), data_base64.clone(), append_enter)?;
                 client
                     .request(RequestBody::Write {
-                        session: session.clone(),
+                        session: session_info.id.to_string(),
                         data: data.clone(),
                     })
                     .await?;
@@ -724,14 +742,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "write",
-            "description": "向会话写入输入，text 与 data_base64 必须且只能给一个；enter 为 true 时末尾追加回车。写入不会返回输出，write 后用 read 配合 wait 等待结果。",
+            "description": "向会话写入输入，text 与 data_base64 必须且只能给一个。串口 text 缺省在末尾追加回车，终端 text 缺省不追加；data_base64 缺省按原始字节发送。enter 显式设为 true/false 时覆盖默认行为。写入不会返回输出，write 后用 read 配合 wait 等待结果。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session": session_prop(),
                     "text": {"type": "string", "description": "按 UTF-8 发送的文本"},
                     "data_base64": {"type": "string", "description": "原始字节的 base64，用于控制字符或二进制数据"},
-                    "enter": {"type": "boolean", "description": "为 true 时在末尾追加 \\r，缺省 false"}
+                    "enter": {"type": "boolean", "description": "显式设为 true 时末尾追加 \\r，设为 false 时不追加；未提供时串口 text 默认追加、终端 text 与 data_base64 默认不追加"}
                 },
                 "required": ["session"]
             }
@@ -1088,12 +1106,14 @@ mod tests {
             SessionBrief {
                 id: 1,
                 name: "2".into(),
+                kind: "terminal".into(),
                 state: "running".into(),
                 created_ms: None,
             },
             SessionBrief {
                 id: 2,
                 name: "b".into(),
+                kind: "serial".into(),
                 state: "running".into(),
                 created_ms: None,
             },
