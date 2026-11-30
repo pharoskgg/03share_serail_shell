@@ -263,11 +263,9 @@ export class CoreClient implements vscode.Disposable {
   }
 
   private async startCore(executablePath: string, home: string): Promise<void> {
-    const configuredHome = vscode.workspace.getConfiguration("sharecore").get<string>("home")?.trim();
     const env = { ...process.env };
-    if (configuredHome) {
-      env.SHARECORE_HOME = path.resolve(configuredHome);
-    }
+    /* 把最终解析后的绝对路径传给 core，避免相对 SHARECORE_HOME 因子进程 cwd 不同而分叉。 */
+    env.SHARECORE_HOME = home;
 
     const child = spawn(executablePath, ["server"], {
       cwd: this.context.extensionPath,

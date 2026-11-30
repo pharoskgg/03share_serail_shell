@@ -187,6 +187,7 @@
 - 新建：`vscode-extension/src/claudeMcp.ts`
 - 修改：`vscode-extension/package.json`
 - 修改：`vscode-extension/src/extension.ts`
+- 修改：`vscode-extension/src/coreClient.ts`（统一向 core 子进程传入已解析的绝对 home）
 
 **接口：**
 
@@ -195,14 +196,14 @@
 - `disconnectClaudeMcp(workspaceFolder): Promise<void>` 移除当前项目 Local 作用域内由本插件注册的 `sharecore`。
 - 设置：`sharecore.claudePath` 默认 `claude`；`sharecore.clientName` 默认 `vscode`；`sharecore.home` 默认空。
 
-- [ ] **步骤 1：** 根据 VSIX target 解析内置可执行文件名和路径；首次使用时复制到全局存储目录。POSIX 系统设置执行权限；复制失败或 MCP 进程占用文件时提供目标路径、关闭 MCP 后重试的提示和错误详情。
-- [ ] **步骤 2：** 使用 `child_process.spawn`（不经 shell 拼接）运行 Claude CLI；以 argv 传递 `mcp add --scope local sharecore -- <binary> mcp --name claude`，避免可执行路径含空格时解析错误。
-- [ ] **步骤 3：** 对同名条目采取幂等检查；配置一致时提示已连接，不一致时先征求替换选择，替换失败时恢复旧配置或清晰提示恢复步骤。
-- [ ] **步骤 4：** 提供断开命令，限定移除当前项目 Local scope 的 sharecore 项，不修改其他项目或作用域的条目。
-- [ ] **步骤 5：** 继承 `SHARECORE_HOME`；若 `sharecore.home` 明确设置，则通过 MCP CLI 的环境参数传入同一路径，保证插件和 Claude MCP 看到相同 core 数据目录。
-- [ ] **步骤 6：** 增加 `sharecore.connectClaude`、`sharecore.disconnectClaude` 命令；没有打开的 workspace folder、CLI 不存在、操作失败、同名冲突和 Claude 需要重连/审批时提供中文说明。
-- [ ] **步骤 7：** 运行 `npm run compile`；预期 MCP 注册模块编译成功。
-- [ ] **步骤 8：** 提交 Claude 接入，提交说明：`feat: 增加 Claude Code MCP 一键接入`。
+- [x] **步骤 1：** 根据 VSIX target 解析内置可执行文件名和路径；首次使用时复制到全局存储目录。POSIX 系统设置执行权限；复制失败或 MCP 进程占用文件时提供目标路径、关闭 MCP 后重试的提示和错误详情。
+- [x] **步骤 2：** 使用 `child_process.spawn`（不经 shell 拼接）运行 Claude CLI；以 argv 传递 `mcp add --scope local sharecore -- <binary> mcp --name claude`，避免可执行路径含空格时解析错误。
+- [x] **步骤 3：** 对同名条目采取幂等检查；配置一致时提示已连接，不一致时先征求替换选择，替换失败时恢复旧配置或清晰提示恢复步骤。
+- [x] **步骤 4：** 提供断开命令，限定移除当前项目 Local scope 的 sharecore 项，不修改其他项目或作用域的条目。
+- [x] **步骤 5：** 继承 `SHARECORE_HOME`；若 `sharecore.home` 明确设置，则通过 MCP CLI 的环境参数传入同一路径，保证插件和 Claude MCP 看到相同 core 数据目录。
+- [x] **步骤 6：** 增加 `sharecore.connectClaude`、`sharecore.disconnectClaude` 命令；没有打开的 workspace folder、CLI 不存在、操作失败、同名冲突和 Claude 需要重连/审批时提供中文说明。
+- [x] **步骤 7：** 运行 `npm run compile`；预期 MCP 注册模块编译成功。
+- [x] **步骤 8：** 提交 Claude 接入，提交说明：`feat: 增加 Claude Code MCP 一键接入`。
 
 ### Task 7：构建四平台 release VSIX
 

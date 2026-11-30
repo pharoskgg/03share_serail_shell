@@ -1,10 +1,27 @@
 import * as vscode from "vscode";
 import { CoreClient } from "./coreClient";
+import { connectClaudeMcp, disconnectClaudeMcp } from "./claudeMcp";
 import { pickSession, sessionFromArgument, SessionTreeProvider } from "./sessionProvider";
 import { createSerialSession, createTerminalSession, sessionCreationError } from "./sessionCreation";
 import { SharedSessionTerminal } from "./sessionTerminal";
 
 let sharedClient: CoreClient | undefined;
+
+async function pickWorkspaceFolder(): Promise<vscode.WorkspaceFolder | undefined> {
+  const folders = vscode.workspace.workspaceFolders;
+  if (!folders || folders.length === 0) {
+    await vscode.window.showErrorMessage("请先打开一个工作区文件夹，再管理 Claude Code MCP。");
+    return undefined;
+  }
+  if (folders.length === 1) {
+    return folders[0];
+  }
+  return vscode.window.showWorkspaceFolderPick({ placeHolder: "选择要配置 ShareCore MCP 的项目" });
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
 
 export function getCoreClient(): CoreClient {
   if (!sharedClient) {
@@ -114,6 +131,34 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   });
 
+  const connectClaudeCommand = vscode.commands.registerCommand("sharecore.connectClaude", async () => {
+    const folder = await pickWorkspaceFolder();
+    if (!folder) {
+      return;
+    }
+    try {
+      await connectClaudeMcp(context, folder);
+    } catch (error) {
+      const message = errorText(error);
+      output.appendLine(`连接 Claude Code MCP 失败：${message}`);
+      await vscode.window.showErrorMessage(`连接 Claude Code MCP 失败：${message}`);
+    }
+  });
+
+  const disconnectClaudeCommand = vscode.commands.registerCommand("sharecore.disconnectClaude", async () => {
+    const folder = await pickWorkspaceFolder();
+    if (!folder) {
+      return;
+    }
+    try {
+      await disconnectClaudeMcp(folder);
+    } catch (error) {
+      const message = errorText(error);
+      output.appendLine(`断开 Claude Code MCP 失败：${message}`);
+      await vscode.window.showErrorMessage(`断开 Claude Code MCP 失败：${message}`);
+    }
+  });
+
   const closeCommand = vscode.commands.registerCommand(
     "sharecore.closeSession",
     async (argument?: unknown) => {
@@ -157,6 +202,8 @@ export function activate(context: vscode.ExtensionContext): void {
     openTerminalCommand,
     createTerminalCommand,
     createSerialCommand,
+    connectClaudeCommand,
+    disconnectClaudeCommand,
     closeCommand,
   );
 }

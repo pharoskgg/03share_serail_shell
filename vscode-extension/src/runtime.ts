@@ -75,7 +75,10 @@ export async function ensureBundledCore(
   } catch (error) {
     await fs.rm(temporaryPath, { force: true }).catch(() => undefined);
     const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`无法将 sharecore 复制到全局存储目录 ${storagePath}：${detail}`);
+    throw new Error(
+      `无法将 sharecore 复制到全局存储目录 ${storagePath}：${detail}。` +
+        "如 Claude MCP 正在使用该 core，请先断开 MCP 后重试。",
+    );
   }
 
   return executablePath;

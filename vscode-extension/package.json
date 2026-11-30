@@ -20,7 +20,9 @@
     "onCommand:sharecore.attachSession",
     "onCommand:sharecore.closeSession",
     "onCommand:sharecore.createTerminal",
-    "onCommand:sharecore.createSerial"
+    "onCommand:sharecore.createSerial",
+    "onCommand:sharecore.connectClaude",
+    "onCommand:sharecore.disconnectClaude"
   ],
   "contributes": {
     "commands": [
@@ -39,6 +41,14 @@
       {
         "command": "sharecore.createSerial",
         "title": "ShareCore: 新建串口会话"
+      },
+      {
+        "command": "sharecore.connectClaude",
+        "title": "ShareCore: 连接 Claude Code MCP"
+      },
+      {
+        "command": "sharecore.disconnectClaude",
+        "title": "ShareCore: 断开 Claude Code MCP"
       },
       {
         "command": "sharecore.closeSession",
@@ -86,6 +96,26 @@
           "group": "1_actions"
         }
       ]
+    },
+    "configuration": {
+      "title": "ShareCore",
+      "properties": {
+        "sharecore.clientName": {
+          "type": "string",
+          "default": "vscode",
+          "description": "ShareCore WebSocket 客户端显示名称。"
+        },
+        "sharecore.claudePath": {
+          "type": "string",
+          "default": "claude",
+          "description": "Claude Code CLI 命令或可执行文件路径。"
+        },
+        "sharecore.home": {
+          "type": "string",
+          "default": "",
+          "description": "ShareCore 数据目录；留空时继承 SHARECORE_HOME 或使用系统默认目录。"
+        }
+      }
     }
   },
   "scripts": {
