@@ -50,6 +50,15 @@ pub fn run_dir() -> PathBuf {
 }
 
 /**
+ * @brief  返回 Web 客户端配置文件路径
+ * @param[in] root  ShareCore 数据根目录
+ * @return `<root>/config/web-client.json`
+ */
+pub fn web_client_config_path(root: &std::path::Path) -> PathBuf {
+    root.join("config").join("web-client.json")
+}
+
+/**
  * @brief  创建目录并原样返回路径
  * @param[in] dir  目标目录
  * @return 传入的目录路径

@@ -2,7 +2,7 @@
   "name": "sharecore-vscode",
   "displayName": "ShareCore 会话",
   "description": "在 VS Code 中接入共享终端和串口会话",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "publisher": "sharecore",
   "engines": {
     "vscode": "^1.90.0"
@@ -20,6 +20,8 @@
     "onCommand:sharecore.refreshSessions",
     "onCommand:sharecore.attachSession",
     "onCommand:sharecore.exportLog",
+    "onCommand:sharecore.openWebClient",
+    "onCommand:sharecore.copyWebToken",
     "onCommand:sharecore.closeSession",
     "onCommand:sharecore.createTerminal",
     "onCommand:sharecore.createSerial",
@@ -41,6 +43,14 @@
       {
         "command": "sharecore.exportLog",
         "title": "ShareCore: 导出会话日志"
+      },
+      {
+        "command": "sharecore.openWebClient",
+        "title": "ShareCore: 打开 Web 客户端"
+      },
+      {
+        "command": "sharecore.copyWebToken",
+        "title": "ShareCore: 复制 Web 访问令牌"
       },
       {
         "command": "sharecore.createTerminal",
@@ -219,6 +229,18 @@
           "default": "",
           "scope": "application",
           "description": "ShareCore 数据目录；留空时继承 SHARECORE_HOME 或使用系统默认目录。"
+        },
+        "sharecore.webClient.enabled": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "是否在局域网启用完整控制的网页客户端；默认关闭。"
+        },
+        "sharecore.webClient.requireAuthentication": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "网页客户端是否要求访问令牌；默认不要求，启用前会显示安全提示。"
         }
       }
     }

@@ -16,6 +16,7 @@ import {
   encodeRequest,
   PROTOCOL_VERSION,
   RequestBody,
+  WebClientStatus,
 } from "./protocol";
 import { ensureBundledCore, getRuntimeTarget } from "./runtime";
 
@@ -48,6 +49,12 @@ export class CoreClientError extends Error {
     super(message);
     this.name = "CoreClientError";
   }
+}
+
+interface CoreClientOptions {
+  homeOverride?: string;
+  startCoreIfMissing?: boolean;
+  upgradeCore?: boolean;
 }
 
 function toBuffer(data: RawData): Buffer {
@@ -164,6 +171,9 @@ export class CoreClient implements vscode.Disposable {
   private readonly eventEmitter = new vscode.EventEmitter<CoreEvent>();
   private readonly frameEmitter = new vscode.EventEmitter<CoreFrame>();
   private readonly disconnectEmitter = new vscode.EventEmitter<void>();
+  private readonly homeOverride?: string;
+  private readonly startCoreIfMissing: boolean;
+  private readonly allowCoreUpgrade: boolean;
   private readonly pending = new Map<number, PendingRequest>();
   private socket: WebSocket | undefined;
   private connecting: Promise<void> | undefined;
@@ -183,7 +193,35 @@ export class CoreClient implements vscode.Disposable {
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly output: vscode.OutputChannel,
-  ) {}
+    options: CoreClientOptions = {},
+  ) {
+    this.homeOverride = options.homeOverride;
+    this.startCoreIfMissing = options.startCoreIfMissing ?? true;
+    this.allowCoreUpgrade = options.upgradeCore ?? true;
+  }
+
+  async reconnectToConfiguredHome(): Promise<void> {
+    if (this.connecting) {
+      await this.connecting.catch(() => undefined);
+    }
+    const socket = this.socket;
+    if (!socket) {
+      return;
+    }
+    if (socket.readyState === WebSocket.CLOSED) {
+      if (this.socket === socket) this.socket = undefined;
+      return;
+    }
+    const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
+    if (socket.readyState < WebSocket.CLOSING) socket.close();
+    await Promise.race([
+      closed,
+      wait(1_000).then(() => {
+        if (socket.readyState !== WebSocket.CLOSED) socket.terminate();
+      }),
+    ]);
+    if (this.socket === socket) this.socket = undefined;
+  }
 
   async connect(): Promise<void> {
     if (this.disposed) {
@@ -279,6 +317,23 @@ export class CoreClient implements vscode.Disposable {
     return result.content;
   }
 
+  async configureWebClient(options: {
+    enabled: boolean;
+    requireAuthentication: boolean;
+    tokenSha256?: string;
+  }): Promise<void> {
+    await this.request({
+      type: "configure_web_client",
+      enabled: options.enabled,
+      require_authentication: options.requireAuthentication,
+      token_sha256: options.tokenSha256,
+    });
+  }
+
+  async getWebClientStatus(): Promise<WebClientStatus> {
+    return this.request<WebClientStatus>({ type: "web_client_status" });
+  }
+
   async dispose(): Promise<void> {
     if (this.disposed) {
       return;
@@ -316,6 +371,9 @@ export class CoreClient implements vscode.Disposable {
     }
 
     if (connectedToDiscovery && discovery) {
+      if (!this.allowCoreUpgrade) {
+        return;
+      }
       if (discovery.version !== expectedVersion) {
         const versionOrder = compareVersions(discovery.version, expectedVersion);
         if (versionOrder === undefined) {
@@ -376,6 +434,10 @@ export class CoreClient implements vscode.Disposable {
         throw new Error(`ShareCore 自动升级后未能连接版本 ${expectedVersion}：${errorMessage(upgradeConnectError ?? "没有发现新服务")}`);
       }
       return;
+    }
+
+    if (!this.startCoreIfMissing) {
+      throw new Error(`无法连接数据目录“${home}”中已运行的 ShareCore core：${errorMessage(lastError ?? "未找到运行中的 core")}`);
     }
 
     const executablePath = await ensureBundledCore(this.context, getRuntimeTarget());
@@ -488,7 +550,7 @@ export class CoreClient implements vscode.Disposable {
   }
 
   private getHome(): string {
-    return resolveShareCoreHome();
+    return this.homeOverride ?? resolveShareCoreHome();
   }
 
   private async readDiscovery(home: string): Promise<DiscoveryInfo | undefined> {
@@ -545,7 +607,8 @@ export class CoreClient implements vscode.Disposable {
     });
     this.socket = socket;
     socket.on("message", this.onMessage);
-    socket.on("close", this.onClose);
+    const onClose = (code: number, reason: Buffer): void => this.handleClose(socket, code, reason);
+    socket.on("close", onClose);
     socket.on("error", this.onSocketError);
 
     try {
@@ -578,7 +641,7 @@ export class CoreClient implements vscode.Disposable {
     } catch (error) {
       socket.terminate();
       socket.off("message", this.onMessage);
-      socket.off("close", this.onClose);
+      socket.off("close", onClose);
       socket.off("error", this.onSocketError);
       if (this.socket === socket) {
         this.socket = undefined;
@@ -704,14 +767,17 @@ export class CoreClient implements vscode.Disposable {
     }
   };
 
-  private readonly onClose = (code: number, reason: Buffer): void => {
+  private handleClose(socket: WebSocket, code: number, reason: Buffer): void {
     this.output.appendLine(`sharecore 连接已关闭（${code}）：${reason.toString("utf8")}`);
+    if (this.socket !== socket) {
+      return;
+    }
     this.socket = undefined;
     this.rejectPending(new Error("ShareCore 连接已关闭。"));
     if (!this.disposed) {
       this.disconnectEmitter.fire();
     }
-  };
+  }
 
   private readonly onSocketError = (error: Error): void => {
     this.output.appendLine(`ShareCore WebSocket 错误：${error.message}`);

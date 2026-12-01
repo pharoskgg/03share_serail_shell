@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>ShareCore 会话</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/xterm.css">
+  <script src="/xterm.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>ShareCore 会话</h1>
+      <p>局域网终端与串口控制</p>
+    </div>
+    <div class="connection"><span id="connectionDot" class="dot"></span><span id="connectionStatus">正在连接</span></div>
+  </header>
+  <section id="authentication" class="auth-panel" hidden>
+    <label for="token">访问令牌</label>
+    <input id="token" type="password" autocomplete="current-password" placeholder="粘贴 VS Code 中生成的访问令牌">
+    <button id="connectButton" class="primary">连接</button>
+    <p>令牌只保存在当前浏览器，用于本次会话和自动重连。</p>
+  </section>
+  <main class="layout">
+    <aside class="sidebar">
+      <div class="section-heading"><h2>共享会话</h2><button id="refreshButton" class="secondary">刷新</button></div>
+      <div id="sessions" class="session-list"><div class="empty">正在读取会话……</div></div>
+      <details open>
+        <summary>新建终端</summary>
+        <form id="terminalForm" class="create-form">
+          <label>名称<input name="name" maxlength="64" placeholder="可留空"></label>
+          <label>启动程序<input name="program" placeholder="留空时使用系统默认 Shell"></label>
+          <label>启动参数<textarea name="args" rows="3" placeholder="每行一个参数"></textarea></label>
+          <label>工作目录<input name="cwd" placeholder="留空时使用系统默认目录"></label>
+          <div class="form-row"><label>列数<input name="cols" type="number" value="100" min="1" max="65535"></label><label>行数<input name="rows" type="number" value="30" min="1" max="65535"></label></div>
+          <button class="primary" type="submit">创建终端会话</button>
+        </form>
+      </details>
+      <details>
+        <summary>新建串口</summary>
+        <form id="serialForm" class="create-form">
+          <label>端口<select name="port" required><option value="">请选择端口</option></select></label>
+          <label>名称<input name="name" maxlength="64" placeholder="可留空"></label>
+          <label>波特率<input name="baud" type="number" value="115200" min="1" max="4294967295" required></label>
+          <div class="form-row">
+            <label>数据位<select name="data_bits"><option>8</option><option>7</option><option>6</option><option>5</option></select></label>
+            <label>停止位<select name="stop_bits"><option>1</option><option>2</option></select></label>
+          </div>
+          <div class="form-row">
+            <label>校验<select name="parity"><option value="none">无</option><option value="odd">奇校验</option><option value="even">偶校验</option></select></label>
+            <label>流控<select name="flow"><option value="none">无</option><option value="software">软件</option><option value="hardware">硬件</option></select></label>
+          </div>
+          <label class="check"><input name="reconnect" type="checkbox" checked>断开后自动重连</label>
+          <button class="primary" type="submit">创建串口会话</button>
+        </form>
+      </details>
+      <p class="notice">网页端具有完整会话控制能力。请仅在可信局域网使用；此服务使用 HTTP，网络流量未加密。<a href="/xterm-license" target="_blank" rel="noopener">查看网页终端组件许可证</a></p>
+    </aside>
+    <section class="workspace">
+      <div id="noSession" class="welcome"><h2>选择一个共享会话</h2><p>你可以 Attach 已有会话，或从左侧创建终端和串口会话。</p></div>
+      <div id="sessionView" hidden>
+        <div class="session-toolbar">
+          <div><h2 id="sessionTitle">会话</h2><p id="sessionDetails"></p></div>
+          <div class="toolbar-actions">
+            <label>尺寸<select id="terminalSize"><option value="80x24">80 × 24</option><option value="100x30" selected>100 × 30</option><option value="120x40">120 × 40</option></select></label>
+            <button id="inputButton" class="secondary">暂停输入</button>
+            <button id="continueButton" class="secondary">继续输出</button>
+            <button id="closeButton" class="danger">关闭会话</button>
+          </div>
+        </div>
+        <div id="terminal" class="terminal-host" aria-label="终端输出与输入"></div>
+        <p id="sessionHint" class="hint"></p>
+      </div>
+      <div id="message" class="message" role="status" hidden></div>
+    </section>
+  </main>
+</body>
+</html>

@@ -15,6 +15,7 @@
 mod conn;
 pub mod discovery;
 pub mod forward;
+mod web_client;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -27,7 +28,9 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::backend::Registry;
+use crate::protocol::WebClientStatus;
 use crate::session::Manager;
+use web_client::WebClientSnapshot;
 
 pub use conn::{HELLO_TIMEOUT_SECS, HISTORY_READ_DEFAULT, HISTORY_READ_MAX, OUTBOUND_CAP};
 
@@ -58,6 +61,11 @@ pub(crate) struct Shared {
      * 关闭最后一个会话会立刻触发空闲退出，而此时那条 close_session 的 ok 应答才刚入队，
      * 直接中止连接会让客户端收不到应答，所以退出必须先让连接自己收尾 */
     pub(crate) shutdown: watch::Sender<bool>,
+    pub(crate) home: PathBuf,
+    pub(crate) web_config: watch::Sender<WebClientSnapshot>,
+    pub(crate) web_status: watch::Sender<WebClientStatus>,
+    pub(crate) web_applied_revision: watch::Sender<u64>,
+    pub(crate) web_config_lock: tokio::sync::Mutex<()>,
 }
 
 /* 发现文件守卫：任何正常退出路径(空闲、ctrl-c、绑定之后的错误)都删除 core.json，客户端不会连到已退出的 core */
@@ -107,20 +115,45 @@ pub async fn run_server(opts: ServerOptions) -> anyhow::Result<()> {
     let guard = DiscoveryGuard { run_dir: run.clone() };
     discovery::write(&run, &discovery::Discovery::current(port))?;
 
+    let initial_web_config = web_client::load_config(&opts.home)?;
+    let (web_config, mut web_config_rx) = watch::channel(WebClientSnapshot {
+        config: initial_web_config,
+        revision: 1,
+    });
+    let (web_status, _) = watch::channel(WebClientStatus::default());
+    let (web_applied_revision, _) = watch::channel(0);
+
     let shared = Arc::new(Shared {
         manager: Arc::clone(&manager),
         allowed_origins: opts.allowed_origins.clone(),
         shutdown: watch::channel(false).0,
+        home: opts.home.clone(),
+        web_config,
+        web_status,
+        web_applied_revision,
+        web_config_lock: tokio::sync::Mutex::new(()),
     });
     let (conns_tx, conns_rx) = watch::channel(0usize);
+    let web_task = tokio::spawn(web_client::run(Arc::clone(&shared), web_config_rx.clone()));
     let idle = async {
         if opts.idle_exit {
-            idle_wait(
-                manager.session_count_watch(),
-                conns_rx,
-                Duration::from_secs(IDLE_EXIT_SECS),
-            )
-            .await;
+            let sessions = manager.session_count_watch();
+            loop {
+                if web_config_rx.borrow_and_update().config.enabled {
+                    if web_config_rx.changed().await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                tokio::select! {
+                    _ = idle_wait(sessions.clone(), conns_rx.clone(), Duration::from_secs(IDLE_EXIT_SECS)) => return,
+                    changed = web_config_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
         } else {
             std::future::pending::<()>().await;
         }
@@ -155,6 +188,7 @@ pub async fn run_server(opts: ServerOptions) -> anyhow::Result<()> {
      * 限时等待后仍未结束的才中止(连接 Drop 时取消订阅)，最后关闭会话 */
     drop(listener);
     shared.shutdown.send_replace(true);
+    let _ = tokio::time::timeout(Duration::from_millis(SHUTDOWN_DRAIN_MS), web_task).await;
     let drained = tokio::time::timeout(Duration::from_millis(SHUTDOWN_DRAIN_MS), async {
         while tasks.join_next().await.is_some() {}
     })

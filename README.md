@@ -4,7 +4,7 @@ sharecore 让 AI 和人同时接入同一个本机终端或串口会话。AI 通
 
 ## VS Code 插件
 
-仓库中的 `vscode-extension/` 提供 VS Code 桌面插件，包含本机平台对应的 ShareCore release core。插件可以查看、Attach 和关闭已有 ShareCore 会话，创建终端或串口会话，并接入 Claude Code 或 Codex 的用户级配置，也可以为 DeepSeek Harness 的指定 profile 配置 ShareCore MCP。
+仓库中的 `vscode-extension/` 提供 VS Code 桌面插件，包含本机平台对应的 ShareCore release core。插件可以查看、Attach 和关闭已有 ShareCore 会话，创建终端或串口会话，并接入 Claude Code 或 Codex 的用户级配置，也可以为 DeepSeek Harness 的指定 profile 配置 ShareCore MCP。VS Code 还可选择启用局域网 Web 客户端并配置可选令牌认证，也可导出时选择是否包含时间戳和操作来源。
 
 运行 Windows x64 本地打包命令后，可从仓库根目录的 `artifacts/` 目录安装 VSIX。其他平台的 VSIX 可在 GitHub Actions 的“打包 VS Code 插件”工作流运行结果中下载。项目只生成 VSIX 工件，不发布到 Marketplace。安装、使用和故障排查见 [`vscode-extension/README.md`](vscode-extension/README.md)。
 

@@ -29,6 +29,7 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use super::forward::{forward, snapshot_type, Ctl, ForwardSpec, Outbound};
+use super::web_client::{self, WebClientConfig};
 use super::Shared;
 use crate::backend::serial::list_ports;
 use crate::permission::{check_permission, ClientInfo, CoreError, Op};
@@ -77,8 +78,10 @@ struct SubState {
 
 /* 已握手连接的状态；Drop 时取消全部订阅，连接无论怎样结束都不会在会话里留下订阅者 */
 struct Conn {
+    shared: Arc<Shared>,
     manager: Arc<Manager>,
     client: ClientInfo,
+    remote: bool,
     out: mpsc::Sender<Outbound>,
     subs: HashMap<u32, SubState>,
     next_sub: u32,
@@ -100,18 +103,27 @@ impl Drop for Conn {
 }
 
 /* 握手回调：只接受 /v1；带 Origin 且不在允许列表的(浏览器页面)一律 403 */
-fn check_handshake(req: &Request, allowed_origins: &[String]) -> Result<(), StatusCode> {
+fn check_handshake(req: &Request, allowed_origins: &[String], require_origin: bool) -> Result<(), StatusCode> {
     if req.uri().path() != "/v1" {
         return Err(StatusCode::NOT_FOUND);
     }
-    if let Some(origin) = req.headers().get("origin") {
-        let allowed = origin
-            .to_str()
-            .map(|o| allowed_origins.iter().any(|a| a == o))
-            .unwrap_or(false);
-        if !allowed {
-            return Err(StatusCode::FORBIDDEN);
-        }
+    let mut origins = req.headers().get_all("origin").iter();
+    let Some(origin) = origins.next() else {
+        return if require_origin {
+            Err(StatusCode::FORBIDDEN)
+        } else {
+            Ok(())
+        };
+    };
+    if origins.next().is_some() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let allowed = origin
+        .to_str()
+        .map(|o| allowed_origins.iter().any(|a| a == o))
+        .unwrap_or(false);
+    if !allowed {
+        return Err(StatusCode::FORBIDDEN);
     }
     Ok(())
 }
@@ -128,10 +140,48 @@ fn reject(status: StatusCode) -> ErrorResponse {
  * @param[in] shared  服务共享状态
  */
 pub async fn handle_connection(stream: TcpStream, shared: Arc<Shared>) {
-    let origins = shared.allowed_origins.clone();
+    handle_connection_inner(stream, shared, None).await;
+}
+
+#[derive(Clone)]
+struct RemoteConnection {
+    config: WebClientConfig,
+    origin: String,
+    shutdown: watch::Receiver<bool>,
+}
+
+pub(super) async fn handle_web_connection(
+    stream: TcpStream,
+    shared: Arc<Shared>,
+    config: WebClientConfig,
+    origin: String,
+    shutdown: watch::Receiver<bool>,
+) {
+    handle_connection_inner(
+        stream,
+        shared,
+        Some(RemoteConnection {
+            config,
+            origin,
+            shutdown,
+        }),
+    )
+    .await;
+}
+
+async fn handle_connection_inner(stream: TcpStream, shared: Arc<Shared>, remote: Option<RemoteConnection>) {
+    let origins = remote
+        .as_ref()
+        .map(|access| vec![access.origin.clone()])
+        .unwrap_or_else(|| shared.allowed_origins.clone());
     /* 回调的返回类型由 tungstenite 规定，Err 只能是完整的 HTTP 响应，无法按 clippy 建议装箱 */
     #[allow(clippy::result_large_err)]
-    let callback = move |req: &Request, resp: Response| check_handshake(req, &origins).map(|_| resp).map_err(reject);
+    let require_origin = remote.is_some();
+    let callback = move |req: &Request, resp: Response| {
+        check_handshake(req, &origins, require_origin)
+            .map(|_| resp)
+            .map_err(reject)
+    };
     let ws = match timeout(
         Duration::from_secs(HELLO_TIMEOUT_SECS),
         tokio_tungstenite::accept_hdr_async(stream, callback),
@@ -151,7 +201,7 @@ pub async fn handle_connection(stream: TcpStream, shared: Arc<Shared>) {
         result = timeout(Duration::from_secs(HELLO_TIMEOUT_SECS), read_hello(&mut incoming)) => result,
         _ = wait_shutdown(&mut shutdown) => return,
     };
-    let hello = match hello {
+    let mut hello = match hello {
         Ok(Some(Ok(hello))) => hello,
         Ok(None) => return,
         Ok(Some(Err(e))) => return reject_hello(&out, &mut writer, &e).await,
@@ -160,6 +210,18 @@ pub async fn handle_connection(stream: TcpStream, shared: Arc<Shared>) {
             return reject_hello(&out, &mut writer, &e).await;
         }
     };
+
+    if let Some(access) = &remote {
+        if access.config.require_authentication && !valid_remote_token(&hello, &access.config) {
+            let e = CoreError::BadRequest("invalid authentication".into());
+            return reject_hello(&out, &mut writer, &e).await;
+        }
+        /* 网页端只能使用 Human 身份，避免远程客户端伪装成 AI */
+        hello.role = crate::permission::Role::Human;
+    } else if matches!(&hello.auth, Some(auth) if !auth.is_null()) {
+        let e = CoreError::BadRequest("auth not supported for local clients".into());
+        return reject_hello(&out, &mut writer, &e).await;
+    }
 
     let client = ClientInfo {
         conn_id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
@@ -179,8 +241,10 @@ pub async fn handle_connection(stream: TcpStream, shared: Arc<Shared>) {
     /* 事件任务在 welcome 入队之后才启动，客户端收到的第一条消息一定是 welcome */
     let events = TaskGuard(tokio::spawn(event_loop(shared.manager.events(), out.clone())));
     let mut conn = Conn {
+        shared: Arc::clone(&shared),
         manager: Arc::clone(&shared.manager),
         client,
+        remote: remote.is_some(),
         out,
         subs: HashMap::new(),
         next_sub: 1,
@@ -198,6 +262,7 @@ pub async fn handle_connection(stream: TcpStream, shared: Arc<Shared>) {
                 draining = true;
                 break;
             }
+            _ = wait_remote_shutdown(&remote) => break,
             msg = incoming.next() => match msg {
                 Some(Ok(Message::Text(text))) => {
                     if !conn.on_text(&text).await {
@@ -221,6 +286,40 @@ pub async fn handle_connection(stream: TcpStream, shared: Arc<Shared>) {
     if draining {
         conn.drain(&mut writer).await;
     }
+}
+
+async fn wait_remote_shutdown(remote: &Option<RemoteConnection>) {
+    if let Some(access) = remote {
+        let mut shutdown = access.shutdown.clone();
+        wait_shutdown(&mut shutdown).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+fn valid_remote_token(hello: &ClientHello, config: &WebClientConfig) -> bool {
+    let Some(provided) = hello.auth.as_ref().and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    let Some(expected) = config.token_sha256.as_deref() else {
+        return false;
+    };
+    let digest = sha256_hex(provided.as_bytes());
+    constant_time_equal(digest.as_bytes(), expected.as_bytes())
+}
+
+pub(crate) fn sha256_hex(value: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(value);
+    format!("{digest:x}")
+}
+
+fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+    let mut difference = left.len() ^ right.len();
+    for index in 0..left.len().max(right.len()) {
+        difference |= usize::from(*left.get(index).unwrap_or(&0) ^ *right.get(index).unwrap_or(&0));
+    }
+    difference == 0
 }
 
 /* 等到服务发出退出信号；信号已经发出时立即返回。
@@ -431,13 +530,46 @@ impl Conn {
                 let ports = tokio::task::spawn_blocking(list_ports).await.unwrap_or_default();
                 Ok(serial_ports_result(&ports))
             }
-            RequestBody::ExportLog { session, format, include_timestamp, include_actor } => match check_permission(c, Op::Export) {
+            RequestBody::ExportLog {
+                session,
+                format,
+                include_timestamp,
+                include_actor,
+            } => match check_permission(c, Op::Export) {
                 Ok(()) => match self.find(&session) {
-                    Ok(s) => export_log(s.info().log_path, format, crate::log::ExportOptions { include_timestamp, include_actor }).await,
+                    Ok(s) => {
+                        export_log(
+                            s.info().log_path,
+                            format,
+                            crate::log::ExportOptions {
+                                include_timestamp,
+                                include_actor,
+                            },
+                        )
+                        .await
+                    }
                     Err(e) => Err(e),
                 },
                 Err(e) => Err(e),
             },
+            RequestBody::ConfigureWebClient {
+                enabled,
+                require_authentication,
+                token_sha256,
+            } => {
+                if self.remote || c.role != crate::permission::Role::Human {
+                    Err(CoreError::Unsupported)
+                } else {
+                    match check_permission(c, Op::SetInput) {
+                        Ok(()) => {
+                            configure_web_client(&self.shared, enabled, require_authentication, token_sha256).await
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+            }
+            RequestBody::WebClientStatus => serde_json::to_value(self.shared.web_status.borrow().clone())
+                .map_err(|error| CoreError::Io(format!("encode Web client status: {error}"))),
         };
         Some(result)
     }
@@ -489,6 +621,83 @@ impl Conn {
     }
 }
 
+async fn configure_web_client(
+    shared: &Arc<Shared>,
+    enabled: bool,
+    require_authentication: bool,
+    token_sha256: Option<String>,
+) -> Result<Value, CoreError> {
+    let _config_guard = shared.web_config_lock.lock().await;
+    let config = if !enabled {
+        WebClientConfig::default()
+    } else if require_authentication {
+        let digest =
+            token_sha256.filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let Some(token_sha256) = digest else {
+            return Err(CoreError::InvalidParams("认证令牌摘要无效".into()));
+        };
+        WebClientConfig {
+            enabled: true,
+            require_authentication: true,
+            token_sha256: Some(token_sha256.to_ascii_lowercase()),
+        }
+    } else {
+        WebClientConfig {
+            enabled: true,
+            require_authentication: false,
+            token_sha256: None,
+        }
+    };
+
+    let previous = shared.web_config.borrow().clone();
+    let changed = previous.config != config;
+
+    /* 禁用或收紧认证时先切换运行状态；持久化失败也不能让旧的宽松 listener 继续服务。 */
+    let restrictive = changed
+        && (!config.enabled
+            || (previous.config.enabled
+                && config.require_authentication
+                && (!previous.config.require_authentication || previous.config.token_sha256 != config.token_sha256)));
+    let mut revision = previous.revision;
+    if restrictive {
+        revision = previous.revision.saturating_add(1);
+        shared.web_config.send_replace(web_client::WebClientSnapshot {
+            config: config.clone(),
+            revision,
+        });
+    }
+
+    let home = shared.home.clone();
+    let to_save = config.clone();
+    let save_result = tokio::task::spawn_blocking(move || web_client::save_config(&home, &to_save))
+        .await
+        .map_err(|error| CoreError::Io(format!("save Web client config: {error}")))?
+        .map_err(|error| CoreError::Io(format!("save Web client config: {error}")));
+    if let Err(error) = save_result {
+        return Err(error);
+    }
+
+    if changed && !restrictive {
+        revision = previous.revision.saturating_add(1);
+        shared.web_config.send_replace(web_client::WebClientSnapshot {
+            config: config.clone(),
+            revision,
+        });
+    }
+    let mut applied = shared.web_applied_revision.subscribe();
+    timeout(
+        Duration::from_secs(15),
+        applied.wait_for(|applied| *applied >= revision),
+    )
+    .await
+    .map_err(|_| CoreError::Io("等待局域网网页服务应用配置超时".into()))?
+    .map_err(|error| CoreError::Io(format!("等待局域网网页服务应用配置失败：{error}")))?;
+    Ok(serde_json::json!({
+        "enabled": config.enabled,
+        "require_authentication": config.require_authentication
+    }))
+}
+
 /* 日志可能很大，读文件与格式化放到 blocking 线程 */
 async fn export_log(
     log_path: String,
@@ -520,17 +729,21 @@ mod tests {
     #[test]
     fn handshake_rules() {
         let none: Vec<String> = Vec::new();
-        assert!(check_handshake(&request("/v1", None), &none).is_ok());
+        assert!(check_handshake(&request("/v1", None), &none, false).is_ok());
         assert_eq!(
-            check_handshake(&request("/v2", None), &none),
+            check_handshake(&request("/v2", None), &none, false),
             Err(StatusCode::NOT_FOUND)
         );
         assert_eq!(
-            check_handshake(&request("/v1", Some("http://evil.example")), &none),
+            check_handshake(&request("/v1", Some("http://evil.example")), &none, false),
             Err(StatusCode::FORBIDDEN)
         );
         assert_eq!(reject(StatusCode::FORBIDDEN).status(), StatusCode::FORBIDDEN);
         let allowed = vec!["http://ok.example".to_string()];
-        assert!(check_handshake(&request("/v1", Some("http://ok.example")), &allowed).is_ok());
+        assert!(check_handshake(&request("/v1", Some("http://ok.example")), &allowed, false).is_ok());
+        assert_eq!(
+            check_handshake(&request("/v1", None), &allowed, true),
+            Err(StatusCode::FORBIDDEN)
+        );
     }
 }

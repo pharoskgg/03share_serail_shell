@@ -9,6 +9,13 @@ export const FRAME_REPLAY = 2;
 export type SessionKind = "terminal" | "serial";
 export type SessionState = "running" | "disconnected" | "exited";
 
+export interface WebClientStatus {
+  enabled: boolean;
+  require_authentication: boolean;
+  urls: string[];
+  error?: string;
+}
+
 export interface CoreSession {
   id: number;
   name: string;
@@ -54,7 +61,9 @@ export type RequestBody =
   | { type: "read_history"; session: string; since: number; max?: number }
   | { type: "wait"; session: string; since: number; cond: WaitCondition; timeout_ms: number; read_max?: number }
   | { type: "list_serial_ports" }
-  | { type: "export_log"; session: string; format?: "text" | "raw"; include_timestamp?: boolean; include_actor?: boolean };
+  | { type: "export_log"; session: string; format?: "text" | "raw"; include_timestamp?: boolean; include_actor?: boolean }
+  | { type: "configure_web_client"; enabled: boolean; require_authentication?: boolean; token_sha256?: string }
+  | { type: "web_client_status" };
 
 export interface CoreWelcome {
   type: "welcome";

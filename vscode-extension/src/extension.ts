@@ -1,7 +1,9 @@
 import * as vscode from "vscode";
+import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
-import { CoreClient } from "./coreClient";
+import { CoreClient, resolveShareCoreHome } from "./coreClient";
 import { connectClaudeMcp, disconnectClaudeMcp } from "./claudeMcp";
 import { connectCodexMcp, disconnectCodexMcp } from "./codexMcp";
 import { connectDeepSeekHarnessMcp } from "./deepSeekHarnessMcp";
@@ -19,6 +21,11 @@ let sharedClient: CoreClient | undefined;
 const terminalPtys = new Set<SharedSessionTerminal>();
 const AI_ONBOARDING_PROMPTED_KEY = "sharecore.aiOnboardingPrompted";
 const DSH_PROFILE_KEY = "sharecore.deepSeekHarnessProfile";
+const WEB_ENABLED_KEY = "sharecore.webClientEnabled";
+const WEB_AUTH_KEY = "sharecore.webClientAuthRequired";
+const WEB_TOKEN_KEY = "sharecore.webClientToken";
+const WEB_HOME_KEY = "sharecore.webClientHome";
+let webSyncQueue: Promise<void> = Promise.resolve();
 
 async function pickMcpClient(placeHolder: string): Promise<"claude" | "codex" | undefined> {
   const selected = await vscode.window.showQuickPick(
@@ -33,6 +40,187 @@ async function pickMcpClient(placeHolder: string): Promise<"claude" | "codex" | 
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+async function configureAuthenticatedWebClient(context: vscode.ExtensionContext, client: CoreClient): Promise<void> {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    let token = await context.secrets.get(WEB_TOKEN_KEY);
+    if (!token) {
+      token = randomBytes(32).toString("base64url");
+      await context.secrets.store(WEB_TOKEN_KEY, token);
+    }
+    const tokenSha256 = createHash("sha256").update(token, "utf8").digest("hex");
+    await client.configureWebClient({ enabled: true, requireAuthentication: true, tokenSha256 });
+    if ((await context.secrets.get(WEB_TOKEN_KEY)) === token) return;
+  }
+
+  await client.configureWebClient({ enabled: false, requireAuthentication: false });
+  throw new Error("多个 VS Code 窗口正在更新 Web 访问令牌，请稍后重试。为避免令牌与 core 配置不一致，网页服务已关闭。");
+}
+
+function queueWebClientSync(
+  context: vscode.ExtensionContext,
+  client: CoreClient,
+  output: vscode.OutputChannel,
+): Promise<void> {
+  const operation = webSyncQueue.catch(() => undefined).then(() => synchronizeWebClientSettings(context, client, output));
+  webSyncQueue = operation;
+  return operation;
+}
+
+function sameHome(left: string, right: string): boolean {
+  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
+async function writeDisabledWebConfig(home: string): Promise<void> {
+  const directory = path.join(home, "config");
+  const destination = path.join(directory, "web-client.json");
+  const temporary = path.join(directory, `web-client-${process.pid}-${randomBytes(5).toString("hex")}.tmp`);
+  await fs.mkdir(directory, { recursive: true });
+  try {
+    await fs.writeFile(
+      temporary,
+      `${JSON.stringify({ enabled: false, require_authentication: false, token_sha256: null }, null, 2)}\n`,
+      { encoding: "utf8", flag: "wx" },
+    );
+    await fs.rename(temporary, destination);
+  } catch (error) {
+    await fs.rm(temporary, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+function isProcessRunning(pid: number | undefined): boolean {
+  if (!pid || !Number.isInteger(pid) || pid < 2) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = error !== null && typeof error === "object" && "code" in error ? error.code : undefined;
+    return code !== "ESRCH";
+  }
+}
+
+async function disableWebClientAtHome(context: vscode.ExtensionContext, output: vscode.OutputChannel, home: string): Promise<void> {
+  const client = new CoreClient(context, output, {
+    homeOverride: home,
+    startCoreIfMissing: false,
+    upgradeCore: false,
+  });
+  try {
+    await client.connect();
+    await client.configureWebClient({ enabled: false, requireAuthentication: false });
+    return;
+  } catch (error) {
+    const discoveryPath = path.join(home, "run", "core.json");
+    let discoveryMayExist = true;
+    try {
+      await fs.access(discoveryPath);
+    } catch (accessError) {
+      const code = accessError && typeof accessError === "object" && "code" in accessError ? accessError.code : undefined;
+      discoveryMayExist = code !== "ENOENT";
+    }
+    if (discoveryMayExist) {
+      let discovery: { pid?: number } | undefined;
+      try {
+        discovery = JSON.parse(await fs.readFile(discoveryPath, "utf8")) as { pid?: number };
+      } catch {
+        discovery = undefined;
+      }
+      if (!discovery?.pid || isProcessRunning(discovery.pid)) {
+        throw new Error(`无法关闭旧数据目录“${home}”中的 Web 服务：${errorText(error)}`);
+      }
+    }
+    await writeDisabledWebConfig(home);
+    output.appendLine(`旧数据目录“${home}”没有运行中的 core，已清除其持久化 Web 启用状态。`);
+  } finally {
+    await client.dispose();
+  }
+}
+
+async function synchronizeWebClientSettings(
+  context: vscode.ExtensionContext,
+  client: CoreClient,
+  output: vscode.OutputChannel,
+): Promise<void> {
+  const currentHome = resolveShareCoreHome();
+  const previousHome = context.globalState.get<string>(WEB_HOME_KEY);
+  if (previousHome && !sameHome(previousHome, currentHome)) {
+    await disableWebClientAtHome(context, output, previousHome);
+    await context.globalState.update(WEB_HOME_KEY, currentHome);
+    await client.reconnectToConfiguredHome();
+  }
+
+  const configuration = vscode.workspace.getConfiguration("sharecore.webClient");
+  const enabled = configuration.get<boolean>("enabled", false);
+  const requireAuthentication = configuration.get<boolean>("requireAuthentication", false);
+  const wasEnabled = context.globalState.get<boolean>(WEB_ENABLED_KEY, false);
+  const previouslyAuthenticated = context.globalState.get<boolean>(WEB_AUTH_KEY, false);
+  const authenticationChanged = wasEnabled && previouslyAuthenticated !== requireAuthentication;
+  const requiresWarning = enabled && (!wasEnabled || authenticationChanged);
+
+  if (requiresWarning) {
+    const detail = requireAuthentication
+      ? "已启用令牌认证，但令牌和会话数据仍通过未加密网络传输。"
+      : "当前未启用访问令牌，同一局域网内的设备可以完整控制共享终端和串口。";
+    const choice = await vscode.window.showWarningMessage(
+      `ShareCore 网页端使用未加密的 HTTP/WebSocket，仅应在可信局域网使用。${detail}`,
+      { modal: true },
+      "继续启用",
+    );
+    if (choice !== "继续启用") {
+      if (wasEnabled) {
+        await configuration.update("requireAuthentication", previouslyAuthenticated, vscode.ConfigurationTarget.Global);
+      } else {
+        await configuration.update("enabled", false, vscode.ConfigurationTarget.Global);
+        await client.configureWebClient({ enabled: false, requireAuthentication: false });
+        await context.secrets.delete(WEB_TOKEN_KEY);
+        await context.globalState.update(WEB_ENABLED_KEY, false);
+        await context.globalState.update(WEB_AUTH_KEY, false);
+        await context.globalState.update(WEB_HOME_KEY, currentHome);
+      }
+      return;
+    }
+  }
+
+  if (!enabled) {
+    await client.configureWebClient({ enabled: false, requireAuthentication: false });
+    await context.secrets.delete(WEB_TOKEN_KEY);
+    await context.globalState.update(WEB_ENABLED_KEY, false);
+    await context.globalState.update(WEB_AUTH_KEY, false);
+    await context.globalState.update(WEB_HOME_KEY, currentHome);
+    return;
+  }
+
+  try {
+    if (requireAuthentication) {
+      await configureAuthenticatedWebClient(context, client);
+    } else {
+      await context.secrets.delete(WEB_TOKEN_KEY);
+      await client.configureWebClient({ enabled: true, requireAuthentication: false });
+    }
+  } catch (error) {
+    if (requireAuthentication) {
+      try {
+        await client.configureWebClient({ enabled: false, requireAuthentication: false });
+      } catch (disableError) {
+        throw new Error(`${errorText(error)}；无法确认 Web 服务已关闭：${errorText(disableError)}`);
+      }
+    }
+    throw error;
+  }
+  await context.globalState.update(WEB_ENABLED_KEY, true);
+  await context.globalState.update(WEB_AUTH_KEY, requireAuthentication);
+  await context.globalState.update(WEB_HOME_KEY, currentHome);
+}
+
+async function waitForWebClientStatus(client: CoreClient): Promise<Awaited<ReturnType<CoreClient["getWebClientStatus"]>>> {
+  let status = await client.getWebClientStatus();
+  for (let attempt = 0; attempt < 15 && !status.enabled && !status.error; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    status = await client.getWebClientStatus();
+  }
+  return status;
 }
 
 function pickExportOptions(): Promise<{ includeTimestamp: boolean; includeActor: boolean } | undefined> {
@@ -211,8 +399,9 @@ export function activate(context: vscode.ExtensionContext): void {
           return;
         }
         const defaultName = `sharecore-${session.name.replace(/[\\/:*?"<>|]/g, "_")}.txt`;
+        const defaultFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? os.homedir();
         const destination = await vscode.window.showSaveDialog({
-          defaultUri: vscode.Uri.file(defaultName),
+          defaultUri: vscode.Uri.file(path.join(defaultFolder, defaultName)),
           saveLabel: "导出日志",
           filters: { "文本日志": ["txt"] },
         });
@@ -229,6 +418,62 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     },
   );
+
+  const openWebClientCommand = vscode.commands.registerCommand("sharecore.openWebClient", async () => {
+    try {
+      const configuration = vscode.workspace.getConfiguration("sharecore.webClient");
+      if (!configuration.get<boolean>("enabled", false)) {
+        const choice = await vscode.window.showInformationMessage(
+          "局域网网页端当前已关闭。启用后，局域网设备可控制共享会话。",
+          "启用并打开",
+        );
+        if (choice !== "启用并打开") {
+          return;
+        }
+        await configuration.update("enabled", true, vscode.ConfigurationTarget.Global);
+      }
+      await queueWebClientSync(context, client, output);
+      const status = await waitForWebClientStatus(client);
+      if (status.error) {
+        await vscode.window.showErrorMessage(status.error);
+        return;
+      }
+      if (!status.enabled || status.urls.length === 0) {
+        await vscode.window.showWarningMessage("ShareCore 网页端没有可用的局域网地址。请检查网卡和网络权限。");
+        return;
+      }
+      let url = status.urls[0];
+      if (status.urls.length > 1) {
+        const selected = await vscode.window.showQuickPick(
+          status.urls.map((value) => ({ label: value, value })),
+          { placeHolder: "选择要打开的局域网地址" },
+        );
+        if (!selected) {
+          return;
+        }
+        url = selected.value;
+      }
+      await vscode.env.openExternal(vscode.Uri.parse(url));
+    } catch (error) {
+      const message = errorText(error);
+      output.appendLine(`打开 Web 客户端失败：${message}`);
+      await vscode.window.showErrorMessage(`打开 Web 客户端失败：${message}`);
+    }
+  });
+
+  const copyWebTokenCommand = vscode.commands.registerCommand("sharecore.copyWebToken", async () => {
+    if (!vscode.workspace.getConfiguration("sharecore.webClient").get<boolean>("requireAuthentication", false)) {
+      await vscode.window.showInformationMessage("当前未启用 Web 访问令牌认证。");
+      return;
+    }
+    const token = await context.secrets.get(WEB_TOKEN_KEY);
+    if (!token) {
+      await vscode.window.showWarningMessage("尚未生成 Web 访问令牌。请先启用并配置访问令牌认证。");
+      return;
+    }
+    await vscode.env.clipboard.writeText(token);
+    await vscode.window.showInformationMessage("Web 访问令牌已复制到剪贴板。");
+  });
 
   const openTerminalCommand = vscode.commands.registerCommand(
     "sharecore.openSessionTerminal",
@@ -375,6 +620,16 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   );
 
+  const webSettingsListener = vscode.workspace.onDidChangeConfiguration((event) => {
+    if (event.affectsConfiguration("sharecore.webClient") || event.affectsConfiguration("sharecore.home")) {
+      void queueWebClientSync(context, client, output).catch(async (error: unknown) => {
+        const message = errorText(error);
+        output.appendLine(`同步 Web 客户端设置失败：${message}`);
+        await vscode.window.showErrorMessage(`同步 Web 客户端设置失败：${message}`);
+      });
+    }
+  });
+
   context.subscriptions.push(
     output,
     client,
@@ -383,6 +638,8 @@ export function activate(context: vscode.ExtensionContext): void {
     refreshCommand,
     attachCommand,
     exportLogCommand,
+    openWebClientCommand,
+    copyWebTokenCommand,
     openTerminalCommand,
     createTerminalCommand,
     createSerialCommand,
@@ -391,6 +648,7 @@ export function activate(context: vscode.ExtensionContext): void {
     disconnectMcpCommand,
     connectAiClientCommand,
     closeCommand,
+    webSettingsListener,
   );
 
   if (context.globalState.get<string>(DSH_PROFILE_KEY)) {
@@ -398,6 +656,11 @@ export function activate(context: vscode.ExtensionContext): void {
       output.appendLine(`更新 DeepSeek Harness MCP 启动器失败：${errorText(error)}`);
     });
   }
+  void queueWebClientSync(context, client, output).catch(async (error: unknown) => {
+    const message = errorText(error);
+    output.appendLine(`同步 Web 客户端设置失败：${message}`);
+    await vscode.window.showErrorMessage(`同步 Web 客户端设置失败：${message}`);
+  });
   void showAiOnboardingOnce(context, output);
 }
 

@@ -34,6 +34,16 @@ pub const FRAME_SNAPSHOT: u8 = 1;
 /* 二进制帧类型：串口最近输出的回放，订阅或 continue 之后的第一帧 */
 pub const FRAME_REPLAY: u8 = 2;
 
+/* Web 服务运行状态不暴露认证令牌或摘要 */
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebClientStatus {
+    pub enabled: bool,
+    pub require_authentication: bool,
+    pub urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /* 二进制帧头长度：4 字节 sub id + 1 字节帧类型 */
 const FRAME_HEADER_LEN: usize = 5;
 
@@ -62,7 +72,7 @@ pub struct ClientHello {
     pub role: Role,
     /* 只读客户端不能改变会话；缺省为 false */
     pub readonly: bool,
-    /* 预留的鉴权字段，第一阶段只接受 null 或缺省 */
+    /* 本机连接须省略或传 null；网页端启用认证时传访问令牌 */
     pub auth: Option<Value>,
 }
 
@@ -147,7 +157,7 @@ impl From<ServerWelcome> for WelcomeWire {
 /**
  * @brief  校验 hello 消息
  * @param[in] h  客户端发来的 hello
- * @return 合法为 Ok；版本不符、带了 auth、名字为空或超过 64 个字符为 BadRequest
+ * @return 合法为 Ok；版本不符、名字为空或超过 64 个字符为 BadRequest
  */
 pub fn validate_hello(h: &ClientHello) -> Result<(), CoreError> {
     if h.version != PROTOCOL_VERSION {
@@ -155,10 +165,6 @@ pub fn validate_hello(h: &ClientHello) -> Result<(), CoreError> {
             "unsupported protocol version {}",
             h.version
         )));
-    }
-    /* 鉴权尚未设计，宁可拒绝也不能让客户端误以为 auth 生效 */
-    if matches!(&h.auth, Some(auth) if !auth.is_null()) {
-        return Err(CoreError::BadRequest("auth not supported".into()));
     }
     let chars = h.name.chars().count();
     if chars == 0 || chars > MAX_NAME_CHARS {
@@ -240,6 +246,14 @@ pub enum RequestBody {
         #[serde(default = "default_true", skip_serializing_if = "is_true")]
         include_actor: bool,
     },
+    ConfigureWebClient {
+        enabled: bool,
+        #[serde(default)]
+        require_authentication: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_sha256: Option<String>,
+    },
+    WebClientStatus,
 }
 
 fn default_true() -> bool {
@@ -564,16 +578,13 @@ mod tests {
     }
 
     #[test]
-    fn hello_rejects_auth_and_version() {
+    fn hello_accepts_auth_for_remote_validation_and_rejects_version() {
         assert_eq!(validate_hello(&hello(1, "a", None)), Ok(()));
         assert_eq!(validate_hello(&hello(1, "a", Some(Value::Null))), Ok(()));
         let from_json: ClientHello =
             serde_json::from_str(r#"{"type":"hello","version":1,"name":"a","role":"ai","auth":null}"#).unwrap();
         assert_eq!(validate_hello(&from_json), Ok(()));
-        assert_eq!(
-            validate_hello(&hello(1, "a", Some(json!({})))),
-            Err(CoreError::BadRequest("auth not supported".into()))
-        );
+        assert_eq!(validate_hello(&hello(1, "a", Some(json!({})))), Ok(()));
         assert_eq!(
             validate_hello(&hello(2, "a", None)),
             Err(CoreError::BadRequest("unsupported protocol version 2".into()))

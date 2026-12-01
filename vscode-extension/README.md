@@ -31,6 +31,16 @@ ShareCore 会话插件让 VS Code 直接连接本机 sharecore 服务。插件 V
 
 插件可以 Attach sharecore 已创建或管理的共享会话。VS Code 自带终端不会自动变成 ShareCore 会话。
 
+## 局域网 Web 客户端
+
+应用设置 `sharecore.webClient.enabled` 默认关闭。启用后，ShareCore core 会在当前私有局域网地址提供浏览器页面，可列出、新建、Attach、输入、调整尺寸、暂停输入和关闭终端或串口会话。新建终端时可指定启动程序、参数和工作目录。执行“ShareCore: 打开 Web 客户端”可启用并打开网页；有多个网卡地址时可以选择访问地址。
+
+访问令牌认证由 `sharecore.webClient.requireAuthentication` 控制，默认关闭。启用或关闭认证时 VS Code 会显示风险确认；开启后令牌保存在 VS Code SecretStorage，执行“ShareCore: 复制 Web 访问令牌”后粘贴到网页。无认证模式下，同一局域网内可访问该地址的设备都能完整控制会话。
+
+网页服务只绑定 RFC1918 IPv4 或 IPv6 ULA 私有地址，不绑定公网地址。网页与会话数据使用未加密的 HTTP/WebSocket，不应通过不可信 Wi-Fi 或公网转发使用。Windows 防火墙可能需要允许 ShareCore core 接受局域网连接；关闭 `sharecore.webClient.enabled` 会停止网页服务并断开远程网页连接，不会结束共享会话。修改 `sharecore.home` 时，插件会先关闭旧数据目录的 Web 服务，再同步到新目录。
+
+网页终端内嵌 xterm.js 6.0.0，MIT 许可及版权声明随 VSIX 附在 `THIRD-PARTY-NOTICES.txt` 中；网页端也提供许可证查看链接。
+
 ## 首次接入 AI 客户端
 
 安装插件并重新加载 VS Code 后，首次激活时会提示接入 Claude Code 或 DeepSeek Harness。选择“稍后”后，提示不会自动重复；可从命令面板运行“ShareCore: 接入 Claude Code 或 DeepSeek Harness”再次打开选择。
@@ -62,6 +72,8 @@ Claude Code CLI 默认命令为 `claude`，Codex CLI 默认命令为 `codex`。�
 | `sharecore.codexPath` | Codex CLI 命令或可执行文件路径，默认 `codex`。 |
 | `sharecore.deepSeekHarnessPath` | DeepSeek Harness CLI 命令或可执行文件路径，默认 `dsh`。 |
 | `sharecore.home` | ShareCore 数据目录。留空时继承 `SHARECORE_HOME`，否则使用系统默认目录。 |
+| `sharecore.webClient.enabled` | 是否启用局域网网页客户端，默认 `false`。 |
+| `sharecore.webClient.requireAuthentication` | 是否要求网页访问令牌，默认 `false`；令牌保存在 VS Code SecretStorage。 |
 | `sharecore.serialDefaults.port` | 新建串口会话时默认端口，默认留空。 |
 | `sharecore.serialDefaults.baudRate` | 默认波特率，默认 `115200`。 |
 | `sharecore.serialDefaults.dataBits` | 默认数据位，默认 `8`。 |

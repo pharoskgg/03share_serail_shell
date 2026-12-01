@@ -37,17 +37,17 @@ core 先写 `core.json.tmp` 再改名为 `core.json`，读者不会读到写了�
 ws://127.0.0.1:<port>/v1
 ```
 
-- 只监听 `127.0.0.1`，不接受其他网卡上的连接。
+- 本机 WebSocket 默认只监听 `127.0.0.1`。启用 Web 客户端后，会另在 RFC1918 IPv4 或 IPv6 ULA 私有地址提供网页和 WebSocket 服务；Web 功能默认关闭。
 - 路径 `/v1` 同时是协议版本，以后不兼容的改动会使用 `/v2`。其他路径在 HTTP 升级阶段返回 HTTP 404，连接不会建立。
-- 当前没有鉴权，安全边界是“只有本机进程能连接”。
+- 本机连接默认不要求鉴权。远程 Web 客户端可选令牌认证；HTTP/WebSocket 不提供 TLS，只适用于可信局域网。
 
 ### 1.3 Origin 规则
 
 浏览器发起的 WebSocket 连接一定带 `Origin` 头，而网页里的任意脚本都能连 `127.0.0.1`。为了防止恶意网页操作用户的终端，core 在握手阶段检查它：
 
-- 带 `Origin` 头且不在允许列表中（按字符串精确比较）：返回 HTTP 403，连接不会建立。
+- 本机 listener 带 `Origin` 头且不在允许列表中（按字符串精确比较）：返回 HTTP 403，连接不会建立。
 - 不带 `Origin` 头（命令行程序、桌面程序、VSCode 扩展的 Node 进程等非浏览器客户端）：允许。
-- 第一阶段允许列表为空，也就是说浏览器页面一律被拒绝。网页客户端需要等后续阶段加入允许列表，或者通过本机的非浏览器进程中转。
+- Web listener 必须带 `Origin`，且只允许与当前网页地址完全一致的值；缺失或不匹配时返回 HTTP 403，不会改变本机 listener 的 Origin 规则。
 
 ## 2. 握手
 
@@ -66,7 +66,7 @@ ws://127.0.0.1:<port>/v1
 | `name` | string | 客户端名字，1 到 64 个字符。它出现在日志的输入来源里，如 `ai:claude` |
 | `role` | string | `"ai"` 或 `"human"`，用来在日志里区分 AI 和人的输入 |
 | `readonly` | bool | 可选，缺省为 `false`。为 `true` 时该连接不能改变会话，见第 8 节 |
-| `auth` | null | 可选。预留字段，只能是 `null` 或缺省；其他值返回 `bad_request`（`bad request: auth not supported`） |
+| `auth` | string / null | 本机连接应省略或传 `null`。远程 Web 连接启用令牌认证时必须传访问令牌字符串；关闭认证时可省略或传 `null`。远程连接在 core 中始终记为 `human` 角色。 |
 
 core 应答：
 
@@ -80,11 +80,13 @@ core 应答：
 | `conn_id` | 本连接的 id |
 | `server_pid` | core 进程号 |
 
-`hello` 校验失败时，core 返回一条 `type` 为 `error` 的消息（`id` 为 `null`，见第 3 节）后关闭连接。例如 `auth` 为 `{}` 时：
+本机连接传入非空 `auth`、远程令牌错误或缺失时，core 返回一条 `type` 为 `error` 的消息（`id` 为 `null`，见第 3 节）后关闭连接。例如本机 `auth` 为 `{}` 时：
 
 ```json
-{"id":null,"type":"error","code":"bad_request","message":"bad request: auth not supported"}
+{"id":null,"type":"error","code":"bad_request","message":"bad request: auth not supported for local clients"}
 ```
+
+远程访问令牌错误时返回通用错误 `bad request: invalid authentication`，不会在错误消息中回显令牌。
 
 第一条文本消息不是合法的 `hello`（不是 JSON、缺字段、`type` 不是 `hello`），或者第一条消息是二进制帧，处理方式相同。连接建立后 10 秒内没有收到 `hello`，core 发送 `bad_request`（`bad request: hello timeout`）后关闭连接。
 
@@ -116,7 +118,7 @@ core 应答：
 
 `code` 是稳定的机器可读错误码（见第 7 节），`message` 是英文说明，只用于展示和排查，不要解析它。
 
-`message` 的取值见第 7 节；`bad_request` 类错误的 `message` 都以 `bad request: ` 开头，例如 `bad request: auth not supported`。
+`message` 的取值见第 7 节；`bad_request` 类错误的 `message` 都以 `bad request: ` 开头，例如 `bad request: auth not supported for local clients`。
 
 请求本身无法解析时（不是 JSON、缺字段、`type` 未知），core 仍然回 `error`，`code` 为 `bad_request`，连接保持打开。能从原文取出 `id` 时回显该 `id`，取不出来时 `id` 为 `null`。这种情况下 `message` 是解析器给出的说明，没有 `bad request: ` 前缀：
 
@@ -424,7 +426,11 @@ core 应答：
 {"id":14,"type":"export_log","session":"build","format":"text"}
 ```
 
-`format` 可选，缺省为 `"text"`。
+`format` 可选，缺省为 `"text"`。Text 可通过两个可选布尔字段省略时间戳或操作来源；未传时均为 `true`。Raw 会忽略这两个选项并逐字节返回原始 JSONL。
+
+```json
+{"id":14,"type":"export_log","session":"build","format":"text","include_timestamp":false,"include_actor":false}
+```
 
 ```json
 {"id":14,"type":"ok","result":{"content":"# session 1 build terminal created by ai:claude\n[2026-11-30 09:00:00.123] ai:claude >> ls\n[2026-11-30 09:00:00.135] device << file.txt\n","format":"text"}}
@@ -442,7 +448,37 @@ core 应答：
 - 事件行 `[YYYY-MM-DD HH:MM:SS.mmm] * <事件名> <JSON 详情>`，例如 resize、输入开关。
 - 日志里无法解析的行写成 `[?] * corrupt_line <行号>`。
 
+`include_timestamp:false` 会从数据行、事件行和损坏行标记中移除时间字段。`include_actor:false` 会从会话元信息移除 `creator`、从数据行移除来源标签、从事件详情移除顶层 `source`；方向、事件名及其他事件字段保留。MCP、CLI 未指定时继续包含两类字段。
+
 只能导出仍在列表中的会话，已关闭的会话返回 `not_found`；它的日志文件仍在 `log_path`，可以直接读取。
+
+### 4.15 configure_web_client
+
+此请求只允许本机 Human 客户端，远程 Web 连接会收到 `unsupported`。配置会保存到 ShareCore home 下的 `config/web-client.json`，服务运行中会立即启用或关闭 LAN listener，不结束会话。请求在 listener 应用对应配置后才返回成功；重复请求会校准磁盘配置但不重启 listener。
+
+```json
+{"id":16,"type":"configure_web_client","enabled":true,"require_authentication":true,"token_sha256":"<64 位十六进制 SHA-256 摘要>"}
+```
+
+`require_authentication` 缺省为 `false`。认证开启时，`token_sha256` 必须是 VS Code 生成的访问令牌 SHA-256 摘要；认证关闭或功能关闭时会清除摘要。该请求成功后返回：
+
+```json
+{"id":16,"type":"ok","result":{"enabled":true,"require_authentication":true}}
+```
+
+### 4.16 web_client_status
+
+查询当前网页服务状态和可用地址，不包含访问令牌或摘要；本机和远程连接都可读取。
+
+```json
+{"id":17,"type":"web_client_status"}
+```
+
+```json
+{"id":17,"type":"ok","result":{"enabled":true,"require_authentication":false,"urls":["http://192.168.1.20:51342"]}}
+```
+
+没有可用私有地址或 listener 启动失败时，`error` 会包含错误说明，`urls` 为空。
 
 ## 5. 事件
 
@@ -567,7 +603,7 @@ core 应答：
 | `busy` | `busy: <说明>`，如 `busy: opening` |
 | `unsupported` | `unsupported operation` |
 | `io` | `io error: <说明>` |
-| `bad_request` | `bad request: <说明>`，如 `bad request: auth not supported`；请求解析失败时例外，见第 3 节 |
+| `bad_request` | `bad request: <说明>`，如 `bad request: invalid authentication`；请求解析失败时例外，见第 3 节 |
 
 ## 8. 输入
 
