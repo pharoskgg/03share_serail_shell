@@ -32,6 +32,22 @@ pub enum ExportFormat {
     Raw,
 }
 
+/* Text 导出可选字段；默认保持旧版输出，兼容 MCP、CLI 等现有客户端 */
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportOptions {
+    pub include_timestamp: bool,
+    pub include_actor: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            include_timestamp: true,
+            include_actor: true,
+        }
+    }
+}
+
 /**
  * @brief  导出会话日志
  * @param[in]  log_path  JSON Lines 日志文件路径
@@ -40,9 +56,26 @@ pub enum ExportFormat {
  * @return 读取或写出失败时返回错误；Text 格式下解析失败的行不算错误，会输出 corrupt_line 提示
  */
 pub fn export(log_path: &Path, format: ExportFormat, out: &mut dyn Write) -> anyhow::Result<()> {
+    export_with_options(log_path, format, ExportOptions::default(), out)
+}
+
+/**
+ * @brief  按指定字段选项导出会话日志
+ * @param[in] log_path  JSON Lines 日志文件路径
+ * @param[in] format    导出格式
+ * @param[in] options   Text 字段选项；Raw 格式忽略
+ * @param[out] out      输出目标
+ * @return 读取或写出失败时返回错误
+ */
+pub fn export_with_options(
+    log_path: &Path,
+    format: ExportFormat,
+    options: ExportOptions,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
     match format {
         ExportFormat::Raw => export_raw(log_path, out),
-        ExportFormat::Text => export_text(log_path, out),
+        ExportFormat::Text => export_text(log_path, options, out),
     }
 }
 
@@ -54,10 +87,11 @@ fn export_raw(log_path: &Path, out: &mut dyn Write) -> anyhow::Result<()> {
 }
 
 /* 按行读取而不是整体读入，日志可能很大；用 read_until 是为了崩溃留下的非 UTF-8 残行也不会让读取失败 */
-fn export_text(log_path: &Path, out: &mut dyn Write) -> anyhow::Result<()> {
+fn export_text(log_path: &Path, options: ExportOptions, out: &mut dyn Write) -> anyhow::Result<()> {
     let mut reader = BufReader::new(File::open(log_path)?);
     let mut exporter = TextExporter {
         out,
+        options,
         sources: BTreeMap::new(),
         open_line: None,
     };
@@ -93,6 +127,7 @@ struct SourceState {
 
 struct TextExporter<'a> {
     out: &'a mut dyn Write,
+    options: ExportOptions,
     sources: BTreeMap<SourceKey, SourceState>,
     /* 当前还没写换行的那一行属于哪个来源；None 表示上一行已结束 */
     open_line: Option<SourceKey>,
@@ -103,11 +138,15 @@ impl TextExporter<'_> {
         match line {
             LogLine::Meta(meta) => {
                 self.close_open_line()?;
-                writeln!(
-                    self.out,
-                    "# session {} {} {} created by {}",
-                    meta.id, meta.name, meta.kind, meta.creator
-                )?;
+                if self.options.include_actor {
+                    writeln!(
+                        self.out,
+                        "# session {} {} {} created by {}",
+                        meta.id, meta.name, meta.kind, meta.creator
+                    )?;
+                } else {
+                    writeln!(self.out, "# session {} {} {}", meta.id, meta.name, meta.kind)?;
+                }
             }
             LogLine::Data {
                 ts_ms,
@@ -127,7 +166,17 @@ impl TextExporter<'_> {
             }
             LogLine::Event { ts_ms, event, detail } => {
                 self.close_open_line()?;
-                writeln!(self.out, "[{}] * {} {}", format_ts(ts_ms), event, detail)?;
+                let mut detail = detail;
+                if !self.options.include_actor {
+                    if let Some(fields) = detail.as_object_mut() {
+                        fields.remove("source");
+                    }
+                }
+                if self.options.include_timestamp {
+                    writeln!(self.out, "[{}] * {} {}", format_ts(ts_ms), event, detail)?;
+                } else {
+                    writeln!(self.out, "* {} {}", event, detail)?;
+                }
             }
         }
         Ok(())
@@ -136,7 +185,11 @@ impl TextExporter<'_> {
     /* 日志行解析失败时给出行号，崩溃留下的半行和人为改坏的行都能被定位 */
     fn corrupt(&mut self, line_no: usize) -> anyhow::Result<()> {
         self.close_open_line()?;
-        writeln!(self.out, "[?] * corrupt_line {}", line_no)?;
+        if self.options.include_timestamp {
+            writeln!(self.out, "[?] * corrupt_line {}", line_no)?;
+        } else {
+            writeln!(self.out, "* corrupt_line {}", line_no)?;
+        }
         Ok(())
     }
 
@@ -167,7 +220,12 @@ impl TextExporter<'_> {
         for segment in text.split_inclusive('\n') {
             if self.open_line.as_ref() != Some(key) {
                 self.close_open_line()?;
-                write!(self.out, "[{}] {} {} ", format_ts(ts_ms), key.0, arrow(key.1))?;
+                match (self.options.include_timestamp, self.options.include_actor) {
+                    (true, true) => write!(self.out, "[{}] {} {} ", format_ts(ts_ms), key.0, arrow(key.1))?,
+                    (true, false) => write!(self.out, "[{}] {} ", format_ts(ts_ms), arrow(key.1))?,
+                    (false, true) => write!(self.out, "{} {} ", key.0, arrow(key.1))?,
+                    (false, false) => write!(self.out, "{} ", arrow(key.1))?,
+                }
                 self.open_line = Some(key.clone());
             }
             self.out.write_all(segment.as_bytes())?;

@@ -10,6 +10,11 @@ import { createSerialSession, createTerminalSession, sessionCreationError } from
 import { SharedSessionTerminal } from "./sessionTerminal";
 import { ensureDeepSeekHarnessMcpLauncher } from "./runtime";
 
+interface ExportOptionItem extends vscode.QuickPickItem {
+  includeTimestamp: boolean;
+  includeActor: boolean;
+}
+
 let sharedClient: CoreClient | undefined;
 const terminalPtys = new Set<SharedSessionTerminal>();
 const AI_ONBOARDING_PROMPTED_KEY = "sharecore.aiOnboardingPrompted";
@@ -28,6 +33,40 @@ async function pickMcpClient(placeHolder: string): Promise<"claude" | "codex" | 
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function pickExportOptions(): Promise<{ includeTimestamp: boolean; includeActor: boolean } | undefined> {
+  return new Promise((resolve) => {
+    const picker = vscode.window.createQuickPick<ExportOptionItem>();
+    const options: ExportOptionItem[] = [
+      { label: "包含时间戳", description: "在数据和事件行中显示发生时间", includeTimestamp: true, includeActor: false },
+      { label: "包含操作来源（Human / AI）", description: "显示数据来源及会话创建者", includeTimestamp: false, includeActor: true },
+    ];
+    picker.title = "选择日志导出内容";
+    picker.placeholder = "可同时选择多个选项；默认包含时间戳和操作来源";
+    picker.canSelectMany = true;
+    picker.ignoreFocusOut = true;
+    picker.items = options;
+    picker.selectedItems = options;
+    let completed = false;
+    const finish = (value: { includeTimestamp: boolean; includeActor: boolean } | undefined) => {
+      if (completed) {
+        return;
+      }
+      completed = true;
+      resolve(value);
+      picker.dispose();
+    };
+    picker.onDidAccept(() => {
+      const selected = new Set(picker.selectedItems.map((item) => item.label));
+      finish({
+        includeTimestamp: selected.has("包含时间戳"),
+        includeActor: selected.has("包含操作来源（Human / AI）"),
+      });
+    });
+    picker.onDidHide(() => finish(undefined));
+    picker.show();
+  });
 }
 
 async function claimAiOnboardingPrompt(context: vscode.ExtensionContext): Promise<boolean> {
@@ -151,6 +190,42 @@ export function activate(context: vscode.ExtensionContext): void {
         const message = error instanceof Error ? error.message : String(error);
         output.appendLine(`Attach 会话失败：${message}`);
         await vscode.window.showErrorMessage(`无法 Attach 会话：${message}`);
+      }
+    },
+  );
+
+  const exportLogCommand = vscode.commands.registerCommand(
+    "sharecore.exportLog",
+    async (argument?: unknown) => {
+      try {
+        let session = sessionFromArgument(argument, provider);
+        if (!session) {
+          session = await pickSession(provider);
+        }
+        if (!session) {
+          return;
+        }
+
+        const options = await pickExportOptions();
+        if (!options) {
+          return;
+        }
+        const defaultName = `sharecore-${session.name.replace(/[\\/:*?"<>|]/g, "_")}.txt`;
+        const destination = await vscode.window.showSaveDialog({
+          defaultUri: vscode.Uri.file(defaultName),
+          saveLabel: "导出日志",
+          filters: { "文本日志": ["txt"] },
+        });
+        if (!destination) {
+          return;
+        }
+        const content = await client.exportLog(String(session.id), options);
+        await fs.writeFile(destination.fsPath, content, "utf8");
+        await vscode.window.showInformationMessage(`已导出会话“${session.name}”的日志。`);
+      } catch (error) {
+        const message = errorText(error);
+        output.appendLine(`导出会话日志失败：${message}`);
+        await vscode.window.showErrorMessage(`导出会话日志失败：${message}`);
       }
     },
   );
@@ -307,6 +382,7 @@ export function activate(context: vscode.ExtensionContext): void {
     treeView,
     refreshCommand,
     attachCommand,
+    exportLogCommand,
     openTerminalCommand,
     createTerminalCommand,
     createSerialCommand,

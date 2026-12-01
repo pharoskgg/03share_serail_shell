@@ -54,7 +54,7 @@ export type RequestBody =
   | { type: "read_history"; session: string; since: number; max?: number }
   | { type: "wait"; session: string; since: number; cond: WaitCondition; timeout_ms: number; read_max?: number }
   | { type: "list_serial_ports" }
-  | { type: "export_log"; session: string; format?: "text" | "raw" };
+  | { type: "export_log"; session: string; format?: "text" | "raw"; include_timestamp?: boolean; include_actor?: boolean };
 
 export interface CoreWelcome {
   type: "welcome";

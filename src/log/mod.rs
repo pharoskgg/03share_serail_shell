@@ -15,7 +15,7 @@
 pub mod export;
 pub mod writer;
 
-pub use export::{export, ExportFormat};
+pub use export::{export, export_with_options, ExportFormat, ExportOptions};
 pub use writer::LogWriter;
 
 use serde::{Deserialize, Serialize};

@@ -27,6 +27,8 @@ ShareCore 会话插件让 VS Code 直接连接本机 sharecore 服务。插件 V
 
 串口写入由 core 累计每 8 字节等待 15 毫秒的节奏发送，计数跨多次短写入保留，给接收速度较慢的设备留出处理时间。通过 MCP 的 `write` 工具发送串口 `text` 时，缺省会在末尾追加回车 `\r`；应用设置 `sharecore.serialDefaults.appendEnter` 可关闭默认追加，`enter: true/false` 可单次覆盖。`data_base64` 缺省按原始字节发送，不自动追加回车。终端会话的文本缺省不追加回车。更改默认追加设置后，需重启或重新连接所选 AI 客户端以载入新值。
 
+执行“ShareCore: 导出会话日志”或在会话行菜单中选择导出，可保存 Text 日志。导出前可分别选择是否包含时间戳和操作来源，两个选项默认开启；取消后导出仍保留数据方向、事件内容及其他详情。该入口不修改 Raw 原始 JSONL 导出。
+
 插件可以 Attach sharecore 已创建或管理的共享会话。VS Code 自带终端不会自动变成 ShareCore 会话。
 
 ## 首次接入 AI 客户端

@@ -19,6 +19,7 @@
     "onView:sharecore.sessions",
     "onCommand:sharecore.refreshSessions",
     "onCommand:sharecore.attachSession",
+    "onCommand:sharecore.exportLog",
     "onCommand:sharecore.closeSession",
     "onCommand:sharecore.createTerminal",
     "onCommand:sharecore.createSerial",
@@ -36,6 +37,10 @@
       {
         "command": "sharecore.attachSession",
         "title": "ShareCore: Attach 会话"
+      },
+      {
+        "command": "sharecore.exportLog",
+        "title": "ShareCore: 导出会话日志"
       },
       {
         "command": "sharecore.createTerminal",
@@ -105,6 +110,11 @@
           "command": "sharecore.closeSession",
           "when": "view == sharecore.sessions && viewItem == sharecore.session",
           "group": "1_actions"
+        },
+        {
+          "command": "sharecore.exportLog",
+          "when": "view == sharecore.sessions && viewItem == sharecore.session",
+          "group": "2_actions"
         }
       ]
     },

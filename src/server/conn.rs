@@ -31,7 +31,6 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use super::forward::{forward, snapshot_type, Ctl, ForwardSpec, Outbound};
 use super::Shared;
 use crate::backend::serial::list_ports;
-use crate::log::export;
 use crate::permission::{check_permission, ClientInfo, CoreError, Op};
 use crate::protocol::{
     core_error_response, create_session_result, empty_result, encode_frame, error_response, event_message,
@@ -432,9 +431,9 @@ impl Conn {
                 let ports = tokio::task::spawn_blocking(list_ports).await.unwrap_or_default();
                 Ok(serial_ports_result(&ports))
             }
-            RequestBody::ExportLog { session, format } => match check_permission(c, Op::Export) {
+            RequestBody::ExportLog { session, format, include_timestamp, include_actor } => match check_permission(c, Op::Export) {
                 Ok(()) => match self.find(&session) {
-                    Ok(s) => export_log(s.info().log_path, format).await,
+                    Ok(s) => export_log(s.info().log_path, format, crate::log::ExportOptions { include_timestamp, include_actor }).await,
                     Err(e) => Err(e),
                 },
                 Err(e) => Err(e),
@@ -491,10 +490,14 @@ impl Conn {
 }
 
 /* 日志可能很大，读文件与格式化放到 blocking 线程 */
-async fn export_log(log_path: String, format: crate::log::ExportFormat) -> Result<Value, CoreError> {
+async fn export_log(
+    log_path: String,
+    format: crate::log::ExportFormat,
+    options: crate::log::ExportOptions,
+) -> Result<Value, CoreError> {
     let content = tokio::task::spawn_blocking(move || {
         let mut buf = Vec::new();
-        export(Path::new(&log_path), format, &mut buf).map(|_| buf)
+        crate::log::export_with_options(Path::new(&log_path), format, options, &mut buf).map(|_| buf)
     })
     .await
     .map_err(|e| CoreError::Io(format!("export task failed: {e}")))?

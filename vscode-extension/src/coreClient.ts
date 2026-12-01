@@ -268,6 +268,17 @@ export class CoreClient implements vscode.Disposable {
     await this.request<Record<string, never>>({ type: "resize", session, cols, rows });
   }
 
+  async exportLog(session: string, options: { includeTimestamp: boolean; includeActor: boolean }): Promise<string> {
+    const result = await this.request<{ content: string }>({
+      type: "export_log",
+      session,
+      format: "text",
+      include_timestamp: options.includeTimestamp,
+      include_actor: options.includeActor,
+    });
+    return result.content;
+  }
+
   async dispose(): Promise<void> {
     if (this.disposed) {
       return;

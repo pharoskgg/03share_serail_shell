@@ -235,7 +235,19 @@ pub enum RequestBody {
         session: String,
         #[serde(default)]
         format: ExportFormat,
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        include_timestamp: bool,
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        include_actor: bool,
     },
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /* 一个带关联 id 的请求；线上是扁平对象，id 与请求体字段在同一层 */

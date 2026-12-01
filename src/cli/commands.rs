@@ -304,6 +304,8 @@ pub async fn export(target: &str, format: ExportFormat, output: Option<&Path>) -
             .request(RequestBody::ExportLog {
                 session: target.to_string(),
                 format,
+                include_timestamp: true,
+                include_actor: true,
             })
             .await?;
         client.close().await;

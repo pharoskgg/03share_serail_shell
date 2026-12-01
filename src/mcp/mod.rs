@@ -609,6 +609,8 @@ impl Server {
                     .request(RequestBody::ExportLog {
                         session: session.clone(),
                         format: *format,
+                        include_timestamp: true,
+                        include_actor: true,
                     })
                     .await?;
                 Ok(truncate_tail(result["content"].as_str().unwrap_or(""), *max_chars))
