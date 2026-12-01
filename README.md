@@ -4,7 +4,7 @@ sharecore 让 AI 和人同时接入同一个本机终端或串口会话。AI 通
 
 ## VS Code 插件
 
-仓库中的 `vscode-extension/` 提供 VS Code 桌面插件，包含本机平台对应的 ShareCore release core。插件可以查看、Attach 和关闭已有 ShareCore 会话，创建终端或串口会话，并将 ShareCore MCP 一次接入 Claude Code 或 Codex 的用户级配置。
+仓库中的 `vscode-extension/` 提供 VS Code 桌面插件，包含本机平台对应的 ShareCore release core。插件可以查看、Attach 和关闭已有 ShareCore 会话，创建终端或串口会话，并接入 Claude Code 或 Codex 的用户级配置，也可以为 DeepSeek Harness 的指定 profile 配置 ShareCore MCP。
 
 运行 Windows x64 本地打包命令后，可从仓库根目录的 `artifacts/` 目录安装 VSIX。其他平台的 VSIX 可在 GitHub Actions 的“打包 VS Code 插件”工作流运行结果中下载。项目只生成 VSIX 工件，不发布到 Marketplace。安装、使用和故障排查见 [`vscode-extension/README.md`](vscode-extension/README.md)。
 
@@ -49,7 +49,7 @@ Windows 的可执行文件位于 `target\release\sharecore.exe`，Linux 和 macO
 
 Claude Code 项目 Local 或 Project 作用域中的同名 `sharecore` 配置优先于 User 配置；插件不会自动修改其他项目的配置。Codex CLI 与 Codex IDE 共用用户级 MCP 配置。执行“ShareCore: 断开 AI 客户端 MCP”并选择客户端，可移除对应客户端的用户级条目。[Claude Code MCP 文档](https://code.claude.com/docs/zh-CN/mcp) · [Codex MCP 文档](https://developers.openai.com/codex/mcp)
 
-让 Agent 使用 `open_session` 创建名为 `demo` 的终端或串口会话。通过 MCP `write` 向串口发送 `text` 时，默认会在末尾追加回车 `\r`；终端文本默认不追加。`enter: true` 显式追加回车，`enter: false` 关闭自动追加；`data_base64` 默认保持原始字节。串口后端跨多次写入累计每发送 6 字节暂停 10 毫秒，给接收速度较慢的设备留出处理时间。运行 `sharecore attach demo --name operator` 可在 VS Code 外查看和输入，`sharecore export demo -o demo.txt` 可核对双方的输入来源。
+让 Agent 使用 `open_session` 创建名为 `demo` 的终端或串口会话。通过 MCP `write` 向串口发送 `text` 时，默认会在末尾追加回车 `\r`；终端文本默认不追加。VS Code 设置 `sharecore.serialDefaults.appendEnter` 可切换自动追加，`enter: true/false` 仍可单次覆盖；`data_base64` 默认保持原始字节。修改该设置后，重启或重新连接所选 AI 客户端以载入新配置。串口后端跨多次写入累计每发送 8 字节暂停 15 毫秒，给接收速度较慢的设备留出处理时间。运行 `sharecore attach demo --name operator` 可在 VS Code 外查看和输入，`sharecore export demo -o demo.txt` 可核对双方的输入来源。
 
 `read` 每次返回新增输出，支持等待静默、正则匹配或命令结束。命令结束需要 shell 提供 OSC 133 标记，未检测到标记时服务会改为等待静默。另有 `list_sessions`、`close_session`、`screen`、`set_input`、`list_serial_ports` 和 `export_log` 等工具。
 

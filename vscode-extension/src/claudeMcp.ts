@@ -80,12 +80,13 @@ function isSameConfiguration(
   entry: Record<string, unknown>,
   executablePath: string,
   sharecoreHome: string | undefined,
+  serialAppendEnter: boolean,
 ): boolean {
   const args = entry.args;
   const env = isRecord(entry.env) ? entry.env : {};
-  const expectedEnvKeys = sharecoreHome ? ["SHARECORE_HOME"] : [];
+  const expectedEnvKeys = ["SHARECORE_SERIAL_APPEND_ENTER", ...(sharecoreHome ? ["SHARECORE_HOME"] : [])];
   const actualEnvKeys = Object.keys(env).sort();
-  const expectedSortedKeys = [...expectedEnvKeys].sort();
+  const expectedSortedKeys = expectedEnvKeys.sort();
   return (
     (entry.type === undefined || entry.type === "stdio") &&
     typeof entry.command === "string" &&
@@ -94,7 +95,8 @@ function isSameConfiguration(
     args.length === SERVER_ARGS.length &&
     args.every((arg, index) => arg === SERVER_ARGS[index]) &&
     JSON.stringify(actualEnvKeys) === JSON.stringify(expectedSortedKeys) &&
-    (!sharecoreHome || env.SHARECORE_HOME === sharecoreHome)
+    (!sharecoreHome || env.SHARECORE_HOME === sharecoreHome) &&
+    env.SHARECORE_SERIAL_APPEND_ENTER === String(serialAppendEnter)
   );
 }
 
@@ -249,11 +251,16 @@ async function runClaude(
   }
 }
 
-function addArguments(executablePath: string, sharecoreHome: string | undefined): string[] {
+function addArguments(
+  executablePath: string,
+  sharecoreHome: string | undefined,
+  serialAppendEnter: boolean,
+): string[] {
   const args = ["mcp", "add", "--scope", "user", SERVER_NAME];
   if (sharecoreHome) {
     args.push("--env", `SHARECORE_HOME=${sharecoreHome}`);
   }
+  args.push("--env", `SHARECORE_SERIAL_APPEND_ENTER=${serialAppendEnter}`);
   args.push("--", executablePath, ...SERVER_ARGS);
   return args;
 }
@@ -270,10 +277,11 @@ async function addServer(
   cliPath: string,
   executablePath: string,
   sharecoreHome: string | undefined,
+  serialAppendEnter: boolean,
   cwd: string,
   env: NodeJS.ProcessEnv,
 ): Promise<CommandResult> {
-  return runClaude(cliPath, addArguments(executablePath, sharecoreHome), cwd, env);
+  return runClaude(cliPath, addArguments(executablePath, sharecoreHome, serialAppendEnter), cwd, env);
 }
 
 async function restoreUserEntry(
@@ -281,6 +289,7 @@ async function restoreUserEntry(
   oldEntry: Record<string, unknown>,
   executablePath: string,
   sharecoreHome: string | undefined,
+  serialAppendEnter: boolean,
   cwd: string,
   env: NodeJS.ProcessEnv,
 ): Promise<string | undefined> {
@@ -291,7 +300,7 @@ async function restoreUserEntry(
     }
 
     if (current) {
-      if (!isSameConfiguration(current.value, executablePath, sharecoreHome)) {
+      if (!isSameConfiguration(current.value, executablePath, sharecoreHome, serialAppendEnter)) {
         return "用户级 sharecore 配置已被其他操作修改，为避免覆盖新配置，自动恢复已停止。";
       }
       const removed = await runClaude(
@@ -329,6 +338,7 @@ export async function connectClaudeMcp(
 ): Promise<void> {
   const settings = vscode.workspace.getConfiguration("sharecore");
   const cliPath = settings.get<string>("claudePath", "claude").trim() || "claude";
+  const serialAppendEnter = settings.get<boolean>("serialDefaults.appendEnter", true);
   const configuredHome = settings.get<string>("home")?.trim();
   const inheritedHome = process.env.SHARECORE_HOME?.trim();
   const sharecoreHome = configuredHome
@@ -341,7 +351,7 @@ export async function connectClaudeMcp(
   const executablePath = await ensureBundledCore(context, getRuntimeTarget());
   const existing = await readUserEntry(env);
 
-  if (existing && isSameConfiguration(existing.value, executablePath, sharecoreHome)) {
+  if (existing && isSameConfiguration(existing.value, executablePath, sharecoreHome, serialAppendEnter)) {
     await vscode.window.showInformationMessage(
       "当前用户已配置正确的 ShareCore MCP。其他项目可直接使用；若 Claude 当前会话还未显示工具，请重新连接或重启会话。",
     );
@@ -364,12 +374,12 @@ export async function connectClaudeMcp(
   }
 
   if (!existing) {
-    const result = await addServer(cliPath, executablePath, sharecoreHome, cwd, env);
+    const result = await addServer(cliPath, executablePath, sharecoreHome, serialAppendEnter, cwd, env);
     if (result.code !== 0) {
       throw commandFailure("注册 Claude Code MCP", result);
     }
     const added = await readUserEntry(env);
-    if (!added || !isSameConfiguration(added.value, executablePath, sharecoreHome)) {
+    if (!added || !isSameConfiguration(added.value, executablePath, sharecoreHome, serialAppendEnter)) {
       throw new Error("Claude Code CLI 返回成功，但用户级配置中没有找到匹配的 ShareCore MCP。请检查 Claude Code 用户配置。");
     }
     await vscode.window.showInformationMessage(
@@ -400,6 +410,7 @@ export async function connectClaudeMcp(
       existing.value,
       executablePath,
       sharecoreHome,
+      serialAppendEnter,
       cwd,
       env,
     );
@@ -415,7 +426,7 @@ export async function connectClaudeMcp(
   let added: CommandResult | undefined;
   let addError: string | undefined;
   try {
-    added = await addServer(cliPath, executablePath, sharecoreHome, cwd, env);
+    added = await addServer(cliPath, executablePath, sharecoreHome, serialAppendEnter, cwd, env);
     if (added.code !== 0) {
       addError = commandFailure("替换 ShareCore MCP", added).message;
     }
@@ -425,7 +436,7 @@ export async function connectClaudeMcp(
   if (!addError) {
     try {
       const addedEntry = await readUserEntry(env);
-      if (!addedEntry || !isSameConfiguration(addedEntry.value, executablePath, sharecoreHome)) {
+      if (!addedEntry || !isSameConfiguration(addedEntry.value, executablePath, sharecoreHome, serialAppendEnter)) {
         addError = "Claude Code CLI 返回成功，但用户级配置中没有找到匹配的 ShareCore MCP。";
       }
     } catch (error) {
@@ -445,6 +456,7 @@ export async function connectClaudeMcp(
     existing.value,
     executablePath,
     sharecoreHome,
+    serialAppendEnter,
     cwd,
     env,
   );

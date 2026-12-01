@@ -28,8 +28,8 @@ const DEFAULT_BAUD: u32 = 115200;
 const DEFAULT_DATA_BITS: u8 = 8;
 const DEFAULT_STOP_BITS: u8 = 1;
 const READ_BUF_SIZE: usize = 4096;
-const WRITE_CHUNK_BYTES: usize = 6;
-const WRITE_CHUNK_DELAY_MS: u64 = 10;
+const WRITE_CHUNK_BYTES: usize = 8;
+const WRITE_CHUNK_DELAY_MS: u64 = 15;
 
 /* 读超时是 write 与 close 能插进来的粒度，超时本身不算错误 */
 const READ_TIMEOUT_MS: u64 = 50;
@@ -547,7 +547,7 @@ impl SessionBackend for SerialBackend {
                 self.write_chunk_progress += progressed;
                 if self.write_chunk_progress == WRITE_CHUNK_BYTES {
                     self.write_chunk_progress = 0;
-                    /* 累计发送 6 字节后在锁外等待，让设备有时间处理接收缓冲 */
+                    /* 累计发送 8 字节后在锁外等待，让设备有时间处理接收缓冲 */
                     thread::sleep(Duration::from_millis(WRITE_CHUNK_DELAY_MS));
                 }
             }

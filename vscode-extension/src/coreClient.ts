@@ -23,6 +23,10 @@ const CONNECT_TIMEOUT_MS = 2_000;
 const STARTUP_TIMEOUT_MS = 5_000;
 const STARTUP_POLL_MS = 100;
 const HANDSHAKE_TIMEOUT_MS = 5_000;
+const CORE_UPGRADE_ATTEMPTS = 3;
+const CORE_EXIT_TIMEOUT_MS = 5_000;
+const CORE_UPGRADE_CLOSE_WAIT_MS = 500;
+let coreUpgradePromise: Promise<void> | undefined;
 
 interface DiscoveryInfo {
   port: number;
@@ -64,6 +68,98 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function compareVersions(left: string | undefined, right: string): number | undefined {
+  if (!left) {
+    return undefined;
+  }
+  const leftMatch = /^(\d+)\.(\d+)\.(\d+)/.exec(left);
+  const rightMatch = /^(\d+)\.(\d+)\.(\d+)/.exec(right);
+  if (!leftMatch || !rightMatch) {
+    return undefined;
+  }
+  for (let index = 1; index <= 3; index += 1) {
+    const leftPart = Number(leftMatch[index]);
+    const rightPart = Number(rightMatch[index]);
+    if (leftPart !== rightPart) {
+      return leftPart > rightPart ? 1 : -1;
+    }
+  }
+  return 0;
+}
+
+function isNodeError(error: unknown): error is NodeJS.ErrnoException {
+  return error !== null && typeof error === "object" && "code" in error;
+}
+
+function processIsRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return isNodeError(error) && error.code === "EPERM";
+  }
+}
+
+/** 与扩展、MCP 子进程共用同一 ShareCore 数据目录。 */
+export function resolveShareCoreHome(): string {
+  const configured = vscode.workspace.getConfiguration("sharecore").get<string>("home")?.trim();
+  if (configured) {
+    return path.resolve(configured);
+  }
+  const fromEnvironment = process.env.SHARECORE_HOME?.trim();
+  if (fromEnvironment) {
+    return path.resolve(fromEnvironment);
+  }
+
+  switch (process.platform) {
+    case "win32":
+      return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "sharecore");
+    case "darwin":
+      return path.join(os.homedir(), "Library", "Application Support", "sharecore");
+    default:
+      return path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share"), "sharecore");
+  }
+}
+
+async function terminateCoreProcess(pid: number): Promise<void> {
+  if (!Number.isInteger(pid) || pid < 2 || pid === process.pid) {
+    throw new Error(`拒绝结束无效的 ShareCore 进程号：${pid}`);
+  }
+
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch (error) {
+    if (!isNodeError(error) || error.code !== "ESRCH") {
+      throw new Error(`无法结束旧 ShareCore 进程 ${pid}：${errorMessage(error)}`);
+    }
+    return;
+  }
+
+  const deadline = Date.now() + CORE_EXIT_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    if (!processIsRunning(pid)) {
+      return;
+    }
+    await wait(100);
+  }
+
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch (error) {
+    if (!isNodeError(error) || error.code !== "ESRCH") {
+      throw new Error(`旧 ShareCore 进程 ${pid} 未能正常退出，也无法强制结束：${errorMessage(error)}`);
+    }
+  }
+  const killDeadline = Date.now() + 1_000;
+  while (Date.now() < killDeadline) {
+    if (!processIsRunning(pid)) {
+      return;
+    }
+    await wait(100);
+  }
+  throw new Error(`旧 ShareCore 进程 ${pid} 仍在运行，无法启动新版本。`);
+}
+
 export class CoreClient implements vscode.Disposable {
   private readonly eventEmitter = new vscode.EventEmitter<CoreEvent>();
   private readonly frameEmitter = new vscode.EventEmitter<CoreFrame>();
@@ -72,6 +168,7 @@ export class CoreClient implements vscode.Disposable {
   private socket: WebSocket | undefined;
   private connecting: Promise<void> | undefined;
   private serverProcess: ChildProcess | undefined;
+  private connectedServerPid: number | undefined;
   private nextId = 1;
   private disposed = false;
 
@@ -190,12 +287,14 @@ export class CoreClient implements vscode.Disposable {
   private async connectInternal(): Promise<void> {
     const home = this.getHome();
     const discovery = await this.readDiscovery(home);
+    const expectedVersion = String(this.context.extension.packageJSON.version ?? "0.0.0");
     let lastError: unknown;
+    let connectedToDiscovery = false;
 
     if (discovery) {
       try {
         await this.connectPort(discovery.port);
-        return;
+        connectedToDiscovery = true;
       } catch (error) {
         if (error instanceof CoreClientError) {
           throw error;
@@ -203,6 +302,69 @@ export class CoreClient implements vscode.Disposable {
         lastError = error;
         this.output.appendLine(`发现文件中的 core 不可连接，将尝试启动：${errorMessage(error)}`);
       }
+    }
+
+    if (connectedToDiscovery && discovery) {
+      if (discovery.version !== expectedVersion) {
+        const versionOrder = compareVersions(discovery.version, expectedVersion);
+        if (versionOrder === undefined) {
+          throw new Error(
+            `无法比较当前 ShareCore core 版本“${discovery.version ?? "未知"}”与插件内置版本“${expectedVersion}”；为避免意外降级或结束会话，未自动替换正在运行的 core。`,
+          );
+        }
+        if (versionOrder > 0) {
+          this.output.appendLine(
+            `当前 ShareCore core 版本 ${discovery.version} 高于插件内置版本 ${expectedVersion}，继续连接现有服务。`,
+          );
+          return;
+        }
+        const runningPid = this.connectedServerPid ?? discovery.pid;
+        if (!runningPid) {
+          throw new Error("ShareCore 版本不匹配，但无法确认旧服务进程号；为避免结束其他进程，自动升级已停止。");
+        }
+        const actualVersion = discovery.version ?? "未知";
+        const processInfo = `（PID ${runningPid}）`;
+        const message =
+          `ShareCore 正在从 ${actualVersion}${processInfo} 自动升级到 ${expectedVersion}。` +
+          "正在准备重启旧 core。";
+        this.output.appendLine(message);
+
+        if (!coreUpgradePromise) {
+          coreUpgradePromise = this.upgradeCore(home, runningPid, expectedVersion).finally(() => {
+            coreUpgradePromise = undefined;
+          });
+        }
+        await coreUpgradePromise;
+        const deadline = Date.now() + STARTUP_TIMEOUT_MS;
+        let upgradeConnectError: unknown;
+        while (Date.now() < deadline) {
+          const current = await this.readDiscovery(home);
+          if (!current) {
+            await wait(STARTUP_POLL_MS);
+            continue;
+          }
+          const currentOrder = compareVersions(current.version, expectedVersion);
+          if (currentOrder === undefined) {
+            throw new Error(`无法比较升级后的 ShareCore core 版本“${current.version ?? "未知"}”与插件内置版本“${expectedVersion}”。`);
+          }
+          if (currentOrder < 0) {
+            await wait(STARTUP_POLL_MS);
+            continue;
+          }
+          try {
+            await this.connectPort(current.port, deadline);
+            if (currentOrder > 0) {
+              this.output.appendLine(`检测到更高版本 ShareCore core ${current.version}，已连接现有服务。`);
+            }
+            return;
+          } catch (error) {
+            upgradeConnectError = error;
+            await wait(STARTUP_POLL_MS);
+          }
+        }
+        throw new Error(`ShareCore 自动升级后未能连接版本 ${expectedVersion}：${errorMessage(upgradeConnectError ?? "没有发现新服务")}`);
+      }
+      return;
     }
 
     const executablePath = await ensureBundledCore(this.context, getRuntimeTarget());
@@ -218,6 +380,10 @@ export class CoreClient implements vscode.Disposable {
       if (!current) {
         continue;
       }
+      if (current.version !== expectedVersion) {
+        lastError = new Error(`等待新 core ${expectedVersion}，当前发现 ${current.version ?? "未知"}`);
+        continue;
+      }
       try {
         await this.connectPort(current.port, deadline);
         return;
@@ -229,24 +395,89 @@ export class CoreClient implements vscode.Disposable {
     throw new Error(`ShareCore 在 ${STARTUP_TIMEOUT_MS} 毫秒内未就绪：${errorMessage(lastError ?? "没有发现文件")}`);
   }
 
-  private getHome(): string {
-    const configured = vscode.workspace.getConfiguration("sharecore").get<string>("home")?.trim();
-    if (configured) {
-      return path.resolve(configured);
-    }
-    const fromEnvironment = process.env.SHARECORE_HOME?.trim();
-    if (fromEnvironment) {
-      return path.resolve(fromEnvironment);
-    }
+  private async upgradeCore(
+    home: string,
+    initialPid: number,
+    expectedVersion: string,
+  ): Promise<void> {
+    let serverPid = initialPid;
+    const executablePath = await ensureBundledCore(this.context, getRuntimeTarget());
 
-    switch (process.platform) {
-      case "win32":
-        return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "sharecore");
-      case "darwin":
-        return path.join(os.homedir(), "Library", "Application Support", "sharecore");
-      default:
-        return path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share"), "sharecore");
+    for (let attempt = 1; attempt <= CORE_UPGRADE_ATTEMPTS; attempt += 1) {
+      await this.stopConnectedCore(home, serverPid);
+
+      await this.startCore(executablePath, home);
+      const deadline = Date.now() + STARTUP_TIMEOUT_MS;
+      let outdated: DiscoveryInfo | undefined;
+      let lastError: unknown;
+      while (Date.now() < deadline) {
+        await wait(STARTUP_POLL_MS);
+        const current = await this.readDiscovery(home);
+        if (!current) {
+          continue;
+        }
+        if (current.version === expectedVersion) {
+          this.output.appendLine(`ShareCore core 已升级到 ${expectedVersion}。`);
+          return;
+        }
+        const currentOrder = compareVersions(current.version, expectedVersion);
+        if (currentOrder === undefined) {
+          throw new Error(`无法比较升级期间发现的 ShareCore core 版本“${current.version ?? "未知"}”与目标版本“${expectedVersion}”。`);
+        }
+        if (currentOrder > 0) {
+          this.output.appendLine(`升级期间发现更高版本 ShareCore core ${current.version}，保留现有服务。`);
+          return;
+        }
+        if (current.pid !== serverPid) {
+          outdated = current;
+          break;
+        }
+        lastError = new Error(`仍发现旧版 core ${current.version ?? "未知"}`);
+      }
+
+      if (outdated) {
+        this.output.appendLine(`检测到其他旧版 core ${outdated.version ?? "未知"} 重新启动，将再次切换到 ${expectedVersion}。`);
+        await this.connectPort(outdated.port);
+        serverPid = this.connectedServerPid ?? outdated.pid ?? 0;
+        if (!serverPid) {
+          throw new Error("无法确认重新启动的旧 core 进程号。");
+        }
+        if (attempt === CORE_UPGRADE_ATTEMPTS) {
+          await this.stopConnectedCore(home, serverPid);
+          throw new Error(`ShareCore core 在 ${CORE_UPGRADE_ATTEMPTS} 次尝试后仍被旧版进程重新启动。`);
+        }
+        continue;
+      }
+
+      throw new Error(
+        `ShareCore core 升级到 ${expectedVersion} 失败：${errorMessage(lastError ?? "未发现新服务")}`,
+      );
     }
+    throw new Error(`ShareCore core 在 ${CORE_UPGRADE_ATTEMPTS} 次尝试后仍未升级到 ${expectedVersion}。`);
+  }
+
+  private async stopConnectedCore(home: string, serverPid: number): Promise<void> {
+    const sessions = await this.listSessions();
+    if (sessions.length > 0) {
+      void vscode.window.showInformationMessage(
+        `ShareCore 正在升级，将关闭 ${sessions.length} 个旧会话；关联终端程序会结束，串口会释放。`,
+      );
+    }
+    for (const session of sessions) {
+      await this.closeSession(String(session.id));
+    }
+    this.output.appendLine(`已正常关闭旧 core 的 ${sessions.length} 个会话，准备结束进程 ${serverPid}。`);
+    await wait(CORE_UPGRADE_CLOSE_WAIT_MS);
+    await terminateCoreProcess(serverPid);
+
+    const currentDiscovery = await this.readDiscovery(home);
+    if (currentDiscovery?.pid === serverPid) {
+      await fs.rm(path.join(home, "run", "core.json"), { force: true });
+    }
+  }
+
+  private getHome(): string {
+    return resolveShareCoreHome();
   }
 
   private async readDiscovery(home: string): Promise<DiscoveryInfo | undefined> {
@@ -285,6 +516,7 @@ export class CoreClient implements vscode.Disposable {
   }
 
   private async connectPort(port: number, deadline?: number): Promise<void> {
+    this.connectedServerPid = undefined;
     const timeoutWithinDeadline = (maximum: number): number => {
       if (deadline === undefined) {
         return maximum;
@@ -375,6 +607,11 @@ export class CoreClient implements vscode.Disposable {
             finish(new Error(`ShareCore 协议版本不匹配：${response.version}`));
             return;
           }
+          if (!Number.isInteger(response.server_pid) || response.server_pid < 2) {
+            finish(new Error("ShareCore welcome 中的服务进程号无效。"));
+            return;
+          }
+          this.connectedServerPid = response.server_pid;
           finish();
           return;
         }

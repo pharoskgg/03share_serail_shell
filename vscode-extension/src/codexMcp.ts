@@ -257,10 +257,11 @@ function isSameConfiguration(
   entry: CodexEntry,
   executablePath: string,
   sharecoreHome: string | undefined,
+  serialAppendEnter: boolean,
 ): boolean {
   const transport = isRecord(entry.transport) ? (entry.transport as CodexTransport) : {};
   const env = isRecord(transport.env) ? transport.env : {};
-  const expectedEnvKeys = sharecoreHome ? ["SHARECORE_HOME"] : [];
+  const expectedEnvKeys = ["SHARECORE_SERIAL_APPEND_ENTER", ...(sharecoreHome ? ["SHARECORE_HOME"] : [])].sort();
   const actualEnvKeys = Object.keys(env).sort();
   return (
     entry.enabled === true &&
@@ -273,6 +274,7 @@ function isSameConfiguration(
     transport.args.every((arg, index) => arg === SERVER_ARGS[index]) &&
     JSON.stringify(actualEnvKeys) === JSON.stringify(expectedEnvKeys) &&
     (!sharecoreHome || env.SHARECORE_HOME === sharecoreHome) &&
+    env.SHARECORE_SERIAL_APPEND_ENTER === String(serialAppendEnter) &&
     (transport.env_vars === null || transport.env_vars === undefined || (Array.isArray(transport.env_vars) && transport.env_vars.length === 0)) &&
     (transport.cwd === null || transport.cwd === undefined) &&
     (entry.enabled_tools === null || entry.enabled_tools === undefined) &&
@@ -323,11 +325,13 @@ function canRestoreEntry(entry: CodexEntry): boolean {
 function addArguments(
   executablePath: string,
   sharecoreHome: string | undefined,
+  serialAppendEnter: boolean,
 ): string[] {
   const args = ["mcp", "add", SERVER_NAME];
   if (sharecoreHome) {
     args.push("--env", `SHARECORE_HOME=${sharecoreHome}`);
   }
+  args.push("--env", `SHARECORE_SERIAL_APPEND_ENTER=${serialAppendEnter}`);
   args.push("--", executablePath, ...SERVER_ARGS);
   return args;
 }
@@ -357,6 +361,7 @@ async function restoreCodexEntry(
   oldEntry: CodexEntry,
   executablePath: string,
   sharecoreHome: string | undefined,
+  serialAppendEnter: boolean,
   env: NodeJS.ProcessEnv,
 ): Promise<string | undefined> {
   try {
@@ -365,7 +370,7 @@ async function restoreCodexEntry(
       return undefined;
     }
     if (current) {
-      if (!isSameConfiguration(current, executablePath, sharecoreHome)) {
+      if (!isSameConfiguration(current, executablePath, sharecoreHome, serialAppendEnter)) {
         return "当前 sharecore 配置已被其他操作修改，为避免覆盖新配置，自动恢复已停止。";
       }
       const removed = await runCodex(cliPath, ["mcp", "remove", SERVER_NAME], env);
@@ -397,12 +402,13 @@ function configuredSharecoreHome(): string | undefined {
 export async function connectCodexMcp(context: vscode.ExtensionContext): Promise<void> {
   const settings = vscode.workspace.getConfiguration("sharecore");
   const cliPath = settings.get<string>("codexPath", "codex").trim() || "codex";
+  const serialAppendEnter = settings.get<boolean>("serialDefaults.appendEnter", true);
   const env = { ...process.env };
   const sharecoreHome = configuredSharecoreHome();
   const executablePath = await ensureBundledCore(context, getRuntimeTarget());
   const existing = await readCodexEntry(cliPath, env);
 
-  if (existing && isSameConfiguration(existing, executablePath, sharecoreHome)) {
+  if (existing && isSameConfiguration(existing, executablePath, sharecoreHome, serialAppendEnter)) {
     await vscode.window.showInformationMessage(
       "当前用户已配置正确的 ShareCore MCP。Codex CLI 与 Codex IDE 共用用户级配置，其他项目可直接使用。",
     );
@@ -432,12 +438,12 @@ export async function connectCodexMcp(context: vscode.ExtensionContext): Promise
   }
 
   if (!existing) {
-    const result = await runCodex(cliPath, addArguments(executablePath, sharecoreHome), env);
+    const result = await runCodex(cliPath, addArguments(executablePath, sharecoreHome, serialAppendEnter), env);
     if (result.code !== 0) {
       throw commandFailure("注册 Codex MCP", result);
     }
     const added = await readCodexEntry(cliPath, env);
-    if (!added || !isSameConfiguration(added, executablePath, sharecoreHome)) {
+    if (!added || !isSameConfiguration(added, executablePath, sharecoreHome, serialAppendEnter)) {
       throw new Error("Codex CLI 返回成功，但用户级配置中没有找到匹配的 ShareCore MCP。请检查 Codex 用户配置。");
     }
     await vscode.window.showInformationMessage(
@@ -457,7 +463,7 @@ export async function connectCodexMcp(context: vscode.ExtensionContext): Promise
     removeError = errorMessage(error);
   }
   if (removeError) {
-    const restoreError = await restoreCodexEntry(cliPath, existing, executablePath, sharecoreHome, env);
+    const restoreError = await restoreCodexEntry(cliPath, existing, executablePath, sharecoreHome, serialAppendEnter, env);
     if (restoreError) {
       throw new Error(`移除旧配置失败：${removeError}\n恢复旧配置失败：${restoreError}\n旧配置备份保存在：${rollbackPath}`);
     }
@@ -467,7 +473,7 @@ export async function connectCodexMcp(context: vscode.ExtensionContext): Promise
 
   let addError: string | undefined;
   try {
-    const added = await runCodex(cliPath, addArguments(executablePath, sharecoreHome), env);
+    const added = await runCodex(cliPath, addArguments(executablePath, sharecoreHome, serialAppendEnter), env);
     if (added.code !== 0) {
       addError = commandFailure("替换 Codex MCP", added).message;
     }
@@ -477,7 +483,7 @@ export async function connectCodexMcp(context: vscode.ExtensionContext): Promise
   if (!addError) {
     try {
       const addedEntry = await readCodexEntry(cliPath, env);
-      if (!addedEntry || !isSameConfiguration(addedEntry, executablePath, sharecoreHome)) {
+      if (!addedEntry || !isSameConfiguration(addedEntry, executablePath, sharecoreHome, serialAppendEnter)) {
         addError = "Codex CLI 返回成功，但用户级配置中没有找到匹配的 ShareCore MCP。";
       }
     } catch (error) {
@@ -492,7 +498,7 @@ export async function connectCodexMcp(context: vscode.ExtensionContext): Promise
     return;
   }
 
-  const restoreError = await restoreCodexEntry(cliPath, existing, executablePath, sharecoreHome, env);
+  const restoreError = await restoreCodexEntry(cliPath, existing, executablePath, sharecoreHome, serialAppendEnter, env);
   if (!restoreError) {
     await fs.rm(rollbackPath, { force: true }).catch(() => undefined);
     throw new Error(`${addError}\n旧配置已通过 Codex CLI 恢复。`);

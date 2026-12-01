@@ -1,13 +1,19 @@
 import * as vscode from "vscode";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { CoreClient } from "./coreClient";
 import { connectClaudeMcp, disconnectClaudeMcp } from "./claudeMcp";
 import { connectCodexMcp, disconnectCodexMcp } from "./codexMcp";
+import { connectDeepSeekHarnessMcp } from "./deepSeekHarnessMcp";
 import { pickSession, sessionFromArgument, SessionTreeProvider } from "./sessionProvider";
 import { createSerialSession, createTerminalSession, sessionCreationError } from "./sessionCreation";
 import { SharedSessionTerminal } from "./sessionTerminal";
+import { ensureDeepSeekHarnessMcpLauncher } from "./runtime";
 
 let sharedClient: CoreClient | undefined;
 const terminalPtys = new Set<SharedSessionTerminal>();
+const AI_ONBOARDING_PROMPTED_KEY = "sharecore.aiOnboardingPrompted";
+const DSH_PROFILE_KEY = "sharecore.deepSeekHarnessProfile";
 
 async function pickMcpClient(placeHolder: string): Promise<"claude" | "codex" | undefined> {
   const selected = await vscode.window.showQuickPick(
@@ -22,6 +28,84 @@ async function pickMcpClient(placeHolder: string): Promise<"claude" | "codex" | 
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+async function claimAiOnboardingPrompt(context: vscode.ExtensionContext): Promise<boolean> {
+  const storagePath = context.globalStorageUri.fsPath;
+  const markerPath = path.join(storagePath, "ai-onboarding.prompted");
+  await fs.mkdir(storagePath, { recursive: true });
+
+  if (context.globalState.get<boolean>(AI_ONBOARDING_PROMPTED_KEY)) {
+    try {
+      await fs.writeFile(markerPath, "prompted\n", { encoding: "utf8", flag: "wx" });
+    } catch (error) {
+      const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+      if (code !== "EEXIST") {
+        throw error;
+      }
+    }
+    return false;
+  }
+
+  try {
+    await fs.writeFile(markerPath, "prompted\n", { encoding: "utf8", flag: "wx" });
+  } catch (error) {
+    const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+    if (code === "EEXIST") {
+      await context.globalState.update(AI_ONBOARDING_PROMPTED_KEY, true);
+      return false;
+    }
+    throw error;
+  }
+
+  await context.globalState.update(AI_ONBOARDING_PROMPTED_KEY, true);
+  return true;
+}
+
+async function connectSelectedAiClient(
+  context: vscode.ExtensionContext,
+  output: vscode.OutputChannel,
+  selected: "claude" | "deepseekharness" | undefined,
+): Promise<void> {
+  if (!selected) {
+    return;
+  }
+  const label = selected === "claude" ? "Claude Code" : "DeepSeek Harness";
+  try {
+    if (selected === "claude") {
+      await connectClaudeMcp(context);
+    } else {
+      await connectDeepSeekHarnessMcp(context, output);
+    }
+  } catch (error) {
+    const message = errorText(error);
+    output.appendLine(`接入 ${label} MCP 失败：${message}`);
+    await vscode.window.showErrorMessage(`接入 ${label} MCP 失败：${message}`);
+  }
+}
+
+async function showAiConnectionPrompt(context: vscode.ExtensionContext, output: vscode.OutputChannel): Promise<void> {
+  const choice = await vscode.window.showInformationMessage(
+    "ShareCore 已安装。现在接入一个 AI 客户端，即可在 Claude Code 或 DeepSeek Harness 中使用共享串口和终端。",
+    "接入 Claude Code",
+    "接入 DeepSeek Harness",
+    "稍后",
+  );
+  if (choice === "接入 Claude Code") {
+    await connectSelectedAiClient(context, output, "claude");
+  } else if (choice === "接入 DeepSeek Harness") {
+    await connectSelectedAiClient(context, output, "deepseekharness");
+  }
+}
+
+async function showAiOnboardingOnce(context: vscode.ExtensionContext, output: vscode.OutputChannel): Promise<void> {
+  try {
+    if (await claimAiOnboardingPrompt(context)) {
+      await showAiConnectionPrompt(context, output);
+    }
+  } catch (error) {
+    output.appendLine(`显示 AI 客户端接入提示失败：${errorText(error)}`);
+  }
 }
 
 export function getCoreClient(): CoreClient {
@@ -143,6 +227,10 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   );
 
+  const connectAiClientCommand = vscode.commands.registerCommand("sharecore.connectAiClient", async () => {
+    await showAiConnectionPrompt(context, output);
+  });
+
   const connectMcpCommand = vscode.commands.registerCommand("sharecore.connectMcp", async () => {
     const selected = await pickMcpClient("选择要接入 ShareCore MCP 的 AI 客户端");
     if (!selected) {
@@ -225,8 +313,16 @@ export function activate(context: vscode.ExtensionContext): void {
     configureSerialDefaultsCommand,
     connectMcpCommand,
     disconnectMcpCommand,
+    connectAiClientCommand,
     closeCommand,
   );
+
+  if (context.globalState.get<string>(DSH_PROFILE_KEY)) {
+    void ensureDeepSeekHarnessMcpLauncher(context).catch((error: unknown) => {
+      output.appendLine(`更新 DeepSeek Harness MCP 启动器失败：${errorText(error)}`);
+    });
+  }
+  void showAiOnboardingOnce(context, output);
 }
 
 export async function deactivate(): Promise<void> {

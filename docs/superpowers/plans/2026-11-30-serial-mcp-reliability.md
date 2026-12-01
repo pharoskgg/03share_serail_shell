@@ -4,7 +4,7 @@
 
 **目标：** 修复串口 Agent 输入、串口发送速率和多终端 Attach 问题，提供可编辑的串口默认参数，并让用户选择 Claude Code 或 Codex 做一次用户级 MCP 接入。
 
-**架构：** Rust core 在 MCP 层为串口文本写入补默认回车，在串口后端按 6 字节 / 10 毫秒节流。VS Code 每个 Pseudoterminal 使用独立 WebSocket 客户端；串口默认参数保存在应用级设置；AI 接入通过选择器调用 Claude 或 Codex 原生 CLI 写入用户级配置。
+**架构：** Rust core 在 MCP 层为串口文本写入补默认回车，在串口后端按 8 字节 / 15 毫秒节流。VS Code 每个 Pseudoterminal 使用独立 WebSocket 客户端；串口默认参数保存在应用级设置；AI 接入通过选择器调用 Claude 或 Codex 原生 CLI 写入用户级配置。
 
 **技术栈：** Rust、Tokio、TypeScript、VS Code Extension API、Claude Code CLI、Codex CLI、Cargo、npm、VSIX。
 
@@ -14,8 +14,8 @@
 
 - 新增用户界面文字、文档与代码注释使用中文。
 - 不增加 VS Code Terminal 面板或终端下拉菜单入口；沿用左侧 ShareCore 会话视图和命令面板。
-- MCP 串口 `write.text` 缺省追加 `\r`；`enter:false` 可关闭；`data_base64` 缺省保持原始字节。
-- 所有串口写入跨多次调用累计；每发送完 6 字节暂停 10 毫秒，包括最后一组恰为 6 字节的写入。
+- MCP 串口 `write.text` 缺省追加 `\r`；应用级 `sharecore.serialDefaults.appendEnter` 控制默认行为，`enter` 可单次覆盖；`data_base64` 缺省保持原始字节。
+- 所有串口写入跨多次调用累计；每发送完 8 字节暂停 15 毫秒，包括最后一组恰为 8 字节的写入。
 - 每个 VS Code Terminal Attach 独占一个 `CoreClient`；管理视图仍使用扩展级共享客户端。
 - `sharecore.serialDefaults.*` 与 `sharecore.home` 使用应用级范围，避免工作区间默认值和数据目录不一致。
 - Claude 使用 User 作用域；Codex 使用用户级配置；只修改用户从选择器选中的客户端。
@@ -24,7 +24,7 @@
 ## 重点复核
 
 1. MCP `write` 的文本与 base64、终端与串口、`enter` 显式 true/false 和未提供四种组合须保持各自语义。
-2. 串口写入部分成功、跨 6 字节边界和末尾完整 6 字节时仍保持字节顺序，并准确执行等待。
+2. 串口写入部分成功、跨 8 字节边界和末尾完整 8 字节时仍保持字节顺序，并准确执行等待。
 3. 多个终端 Attach 同一会话时，关闭、退出或重连其中一个不能取消其他终端的订阅。
 4. 串口默认端口不存在或参数被单次覆盖时，不得阻止用户选择有效值或修改用户级默认值。
 5. Claude/Codex CLI 不存在、Windows 脚本包装器、同名配置冲突和替换失败时，原配置须保留或给出恢复信息。
@@ -41,11 +41,11 @@
 **接口：**
 
 - MCP `write` 执行阶段按会话类型决定默认回车：串口文本缺省追加 `\r`，终端文本缺省不追加；显式 `enter` 优先；base64 缺省不追加。
-- `SerialBackend::write(&mut self, data: &[u8])` 跨多次调用累计为 6 字节一段发送，每段完整写出后暂停 10 毫秒再继续，包括最后一个完整 6 字节段。
+- `SerialBackend::write(&mut self, data: &[u8])` 跨多次调用累计为 8 字节一段发送，每段完整写出后暂停 15 毫秒再继续，包括最后一个完整 8 字节段。
 
 - [x] **步骤 1：** 让 `ToolCall::Write` 保留原始 `text` / `data_base64` 来源和 `enter: Option<bool>`；执行写入前解析会话类型，再构造实际字节。
 - [x] **步骤 2：** 更新 `write` 工具说明，明确串口文本默认追加回车、终端缺省不追加、base64 保持原始字节，以及 `enter` 的覆盖语义。
-- [x] **步骤 3：** 在 `SerialBackend::write` 增加跨调用的 6 字节累计边界和 10 毫秒等待；每段共享现有部分写入、超时与断线处理，等待期间不持有串口链路锁。
+- [x] **步骤 3：** 在 `SerialBackend::write` 增加跨调用的 8 字节累计边界和 15 毫秒等待；每段共享现有部分写入、超时与断线处理，等待期间不持有串口链路锁。
 - [x] **步骤 4：** 执行 Rust release 构建和插件 TypeScript 编译，检查结果成功。
 - [x] **步骤 5：** 提交，提交说明：`fix: 修复 Agent 串口写入回车与节流`。
 
@@ -117,10 +117,26 @@
 - 修改：根目录 `README.md`
 - 修改：`docs/superpowers/plans/2026-11-30-serial-mcp-reliability.md`
 
-- [x] **步骤 1：** 更新插件说明，写清串口默认回车、6 字节 / 10 毫秒发送节流、多 Attach 独立工作、串口默认设置编辑和 Claude/Codex 用户级接入。
+- [x] **步骤 1：** 更新插件说明，写清串口默认回车、8 字节 / 15 毫秒发送节流、多 Attach 独立工作、串口默认设置编辑和 Claude/Codex 用户级接入。
 - [x] **步骤 2：** 更新根 README，说明一台机器只需为所选客户端接入一次；提醒 Claude 同名项目级配置优先于 User 配置。
 - [x] **步骤 3：** 核对默认参数、`enter` 覆盖和用户级配置作用范围的文档与实现一致；确认不把 Terminal detach 描述为关闭会话。
 - [x] **步骤 4：** 执行 `npm --prefix vscode-extension run compile` 与 `node scripts/package-vsix.mjs --target win32-x64`；确认生成 Windows x64 VSIX。
 - [x] **步骤 5：** 核对 VSIX 中包含 `bin/win32-x64/sharecore.exe`、扩展编译产物和运行时依赖；确认 Git 工作区不跟踪构建产物。
 - [x] **步骤 6：** 提交，提交说明：`docs: 更新串口与全局 MCP 使用说明`。
+
+### 后续修正：配置自动回车、修复旧 core 缓存并自动升级运行中 core
+
+**文件：**
+
+- 修改：`src/mcp/mod.rs`
+- 修改：`Cargo.toml`、`Cargo.lock`
+- 修改：`vscode-extension/package.json`、`vscode-extension/package-lock.json`
+- 修改：`vscode-extension/src/claudeMcp.ts`、`vscode-extension/src/codexMcp.ts`
+- 修改：`vscode-extension/src/runtime.ts`、`vscode-extension/src/coreClient.ts`
+- 修改：根目录与插件 README、设计稿
+
+- [x] **步骤 1：** 增加应用级 `sharecore.serialDefaults.appendEnter`，默认开启；Claude/Codex MCP 启动环境接收配置，`write.enter` 显式值仍优先。
+- [x] **步骤 2：** 提取 core 时用二进制哈希隔离缓存；版本不匹配时关闭旧 core 的会话并自动重启新版本。
+- [x] **步骤 3：** 将 Cargo 与扩展版本号一并升至 `0.1.2`，更新说明并注明升级会结束旧会话。
+- [x] **步骤 4：** 执行 Rust release 构建、TypeScript 编译和 Windows x64 VSIX 打包；不运行测试。
 

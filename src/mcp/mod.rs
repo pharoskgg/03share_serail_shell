@@ -43,6 +43,9 @@ const DEFAULT_MAX_BYTES: usize = 65_536;
 const DEFAULT_QUIET_MS: u64 = 500;
 /* export_log 缺省最多返回的字符数；日志可能很大，整段塞进 AI 的上下文没有意义 */
 const DEFAULT_MAX_CHARS: usize = 200_000;
+/* MCP 串口文本写入是否默认追加回车；VS Code 会通过用户级 MCP 环境变量设置 */
+const SERIAL_APPEND_ENTER_ENV: &str = "SHARECORE_SERIAL_APPEND_ENTER";
+const DEFAULT_SERIAL_APPEND_ENTER: bool = true;
 /* 历史缓冲丢弃了较早输出时加在文本前的提示 */
 const TRUNCATED_NOTICE: &str = "[sharecore: 较早的输出已被历史缓冲丢弃]";
 
@@ -462,6 +465,7 @@ fn resolve_session<'a>(list: &'a [SessionBrief], key: &str) -> Result<&'a Sessio
 struct Server {
     name: String,
     home: PathBuf,
+    serial_append_enter: bool,
     /* 懒连接；tokio 的锁允许持有它跨越连接过程，让并发的第一次调用只连一次 */
     conn: Mutex<Option<Arc<CoreClient>>>,
     reads: Mutex<HashMap<ReadKey, Arc<Mutex<ReadState>>>>,
@@ -469,9 +473,20 @@ struct Server {
 
 impl Server {
     fn new(name: String) -> Server {
+        let serial_append_enter = match std::env::var(SERIAL_APPEND_ENTER_ENV) {
+            Ok(value) => match value.parse::<bool>() {
+                Ok(enabled) => enabled,
+                Err(_) => {
+                    eprintln!("sharecore mcp: {SERIAL_APPEND_ENTER_ENV} 无效，使用默认值 true");
+                    DEFAULT_SERIAL_APPEND_ENTER
+                }
+            },
+            Err(_) => DEFAULT_SERIAL_APPEND_ENTER,
+        };
         Server {
             name,
             home: paths::home(),
+            serial_append_enter,
             conn: Mutex::new(None),
             reads: Mutex::new(HashMap::new()),
         }
@@ -556,7 +571,8 @@ impl Server {
             } => {
                 let sessions = list_sessions(client).await?;
                 let session_info = resolve_session(&sessions, session)?;
-                let append_enter = enter.unwrap_or(session_info.kind == "serial" && text.is_some());
+                let append_enter =
+                    enter.unwrap_or(self.serial_append_enter && session_info.kind == "serial" && text.is_some());
                 let data = build_write_data(text.clone(), data_base64.clone(), append_enter)?;
                 client
                     .request(RequestBody::Write {
@@ -742,14 +758,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "write",
-            "description": "向会话写入输入，text 与 data_base64 必须且只能给一个。串口 text 缺省在末尾追加回车，终端 text 缺省不追加；data_base64 缺省按原始字节发送。enter 显式设为 true/false 时覆盖默认行为。写入不会返回输出，write 后用 read 配合 wait 等待结果。",
+            "description": "向会话写入输入，text 与 data_base64 必须且只能给一个。串口 text 是否默认追加回车由 MCP 配置控制（默认开启；VS Code 可设置 sharecore.serialDefaults.appendEnter），终端 text 缺省不追加；data_base64 缺省按原始字节发送。enter 显式设为 true/false 时覆盖默认行为。写入不会返回输出，write 后用 read 配合 wait 等待结果。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session": session_prop(),
                     "text": {"type": "string", "description": "按 UTF-8 发送的文本"},
                     "data_base64": {"type": "string", "description": "原始字节的 base64，用于控制字符或二进制数据"},
-                    "enter": {"type": "boolean", "description": "显式设为 true 时末尾追加 \\r，设为 false 时不追加；未提供时串口 text 默认追加、终端 text 与 data_base64 默认不追加"}
+                    "enter": {"type": "boolean", "description": "显式设为 true 时末尾追加 \\r，设为 false 时不追加；未提供时串口 text 按 MCP 配置决定(缺省开启)，终端 text 与 data_base64 默认不追加"}
                 },
                 "required": ["session"]
             }
