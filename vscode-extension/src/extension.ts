@@ -25,6 +25,7 @@ const WEB_ENABLED_KEY = "sharecore.webClientEnabled";
 const WEB_AUTH_KEY = "sharecore.webClientAuthRequired";
 const WEB_TOKEN_KEY = "sharecore.webClientToken";
 const WEB_HOME_KEY = "sharecore.webClientHome";
+const WEB_PENDING_ENABLED_KEY = "sharecore.webClientPendingEnabled";
 let webSyncQueue: Promise<void> = Promise.resolve();
 
 async function pickMcpClient(placeHolder: string): Promise<"claude" | "codex" | undefined> {
@@ -70,6 +71,58 @@ function queueWebClientSync(
 
 function sameHome(left: string, right: string): boolean {
   return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
+function isUnregisteredWebSetting(error: unknown): boolean {
+  const message = errorText(error);
+  return message.includes("sharecore.webClient.enabled") &&
+    (message.includes("没有注册配置") || /not a registered configuration/i.test(message));
+}
+
+async function setWebEnabledPreference(
+  context: vscode.ExtensionContext,
+  configuration: vscode.WorkspaceConfiguration,
+  enabled: boolean,
+): Promise<void> {
+  if (!configuration.inspect<boolean>("enabled")) {
+    await context.globalState.update(WEB_PENDING_ENABLED_KEY, enabled);
+    return;
+  }
+
+  try {
+    await configuration.update("enabled", enabled, vscode.ConfigurationTarget.Global);
+    await context.globalState.update(WEB_PENDING_ENABLED_KEY, false);
+  } catch (error) {
+    if (!isUnregisteredWebSetting(error)) throw error;
+    await context.globalState.update(WEB_PENDING_ENABLED_KEY, enabled);
+  }
+}
+
+async function resolveWebEnabledPreference(
+  context: vscode.ExtensionContext,
+  configuration: vscode.WorkspaceConfiguration,
+): Promise<boolean> {
+  const setting = configuration.inspect<boolean>("enabled");
+  const pending = context.globalState.get<boolean>(WEB_PENDING_ENABLED_KEY, false);
+  if (!setting) {
+    return pending || context.globalState.get<boolean>(WEB_ENABLED_KEY, false);
+  }
+  if (!pending) return configuration.get<boolean>("enabled", false);
+
+  if (setting.globalValue !== undefined) {
+    await context.globalState.update(WEB_PENDING_ENABLED_KEY, false);
+    return configuration.get<boolean>("enabled", false);
+  }
+
+  try {
+    await configuration.update("enabled", true, vscode.ConfigurationTarget.Global);
+    if (configuration.get<boolean>("enabled", false)) {
+      await context.globalState.update(WEB_PENDING_ENABLED_KEY, false);
+    }
+  } catch (error) {
+    if (!isUnregisteredWebSetting(error)) throw error;
+  }
+  return true;
 }
 
 async function writeDisabledWebConfig(home: string): Promise<void> {
@@ -152,8 +205,11 @@ async function synchronizeWebClientSettings(
   }
 
   const configuration = vscode.workspace.getConfiguration("sharecore.webClient");
-  const enabled = configuration.get<boolean>("enabled", false);
-  const requireAuthentication = configuration.get<boolean>("requireAuthentication", false);
+  const enabled = await resolveWebEnabledPreference(context, configuration);
+  const authenticationSetting = configuration.inspect<boolean>("requireAuthentication");
+  const requireAuthentication = authenticationSetting
+    ? configuration.get<boolean>("requireAuthentication", false)
+    : context.globalState.get<boolean>(WEB_AUTH_KEY, false);
   const wasEnabled = context.globalState.get<boolean>(WEB_ENABLED_KEY, false);
   const previouslyAuthenticated = context.globalState.get<boolean>(WEB_AUTH_KEY, false);
   const authenticationChanged = wasEnabled && previouslyAuthenticated !== requireAuthentication;
@@ -172,7 +228,7 @@ async function synchronizeWebClientSettings(
       if (wasEnabled) {
         await configuration.update("requireAuthentication", previouslyAuthenticated, vscode.ConfigurationTarget.Global);
       } else {
-        await configuration.update("enabled", false, vscode.ConfigurationTarget.Global);
+        await setWebEnabledPreference(context, configuration, false);
         await client.configureWebClient({ enabled: false, requireAuthentication: false });
         await context.secrets.delete(WEB_TOKEN_KEY);
         await context.globalState.update(WEB_ENABLED_KEY, false);
@@ -422,7 +478,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const openWebClientCommand = vscode.commands.registerCommand("sharecore.openWebClient", async () => {
     try {
       const configuration = vscode.workspace.getConfiguration("sharecore.webClient");
-      if (!configuration.get<boolean>("enabled", false)) {
+      if (!(await resolveWebEnabledPreference(context, configuration))) {
         const choice = await vscode.window.showInformationMessage(
           "局域网网页端当前已关闭。启用后，局域网设备可控制共享会话。",
           "启用并打开",
@@ -430,7 +486,7 @@ export function activate(context: vscode.ExtensionContext): void {
         if (choice !== "启用并打开") {
           return;
         }
-        await configuration.update("enabled", true, vscode.ConfigurationTarget.Global);
+        await setWebEnabledPreference(context, configuration, true);
       }
       await queueWebClientSync(context, client, output);
       const status = await waitForWebClientStatus(client);
