@@ -9,6 +9,22 @@ const terminal = new window.Terminal({
   theme: { background: "#080b10", foreground: "#d8e1eb", cursor: "#e5ebf2" },
 });
 terminal.open($("#terminal"));
+terminal.attachCustomKeyEventHandler((event) => {
+  if (event.type !== "keydown" || !event.ctrlKey || event.altKey || event.metaKey) return true;
+  const key = event.key.toLowerCase();
+  if (key === "c") {
+    if (terminal.hasSelection()) return false;
+    if (event.shiftKey) return false;
+    terminal.input("\x03");
+    return false;
+  }
+  if (key === "v") return false;
+  if (key === "u" && !event.shiftKey) {
+    terminal.input("\x15");
+    return false;
+  }
+  return true;
+});
 const state = {
   socket: undefined,
   connectionGeneration: 0,
@@ -326,7 +342,7 @@ function renderCurrent() {
   }
   $("#inputButton").textContent = session.input_enabled ? "暂停输入" : "启用输入";
   $("#sessionHint").textContent = session.input_enabled
-    ? "终端支持全屏交互和方向键；输入内容会直接发送到共享会话。"
+    ? "支持全屏交互和方向键；Ctrl+C 无选区时中断，Ctrl+C 有选区时复制，Ctrl+V 粘贴，Ctrl+U 发送清行控制键。"
     : "会话输入已暂停；启用后才能向设备或终端发送内容。";
   terminal.options.disableStdin = !session.input_enabled;
   renderSessions();

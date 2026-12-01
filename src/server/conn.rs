@@ -99,6 +99,7 @@ impl Drop for Conn {
         }
         self.waits.abort_all();
         self.events.take();
+        self.manager.discard_client_pending_input(self.client.conn_id);
     }
 }
 

@@ -2,7 +2,7 @@
   "name": "sharecore-vscode",
   "displayName": "ShareCore 会话",
   "description": "在 VS Code 中接入共享终端和串口会话",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "publisher": "sharecore",
   "engines": {
     "vscode": "^1.90.0"

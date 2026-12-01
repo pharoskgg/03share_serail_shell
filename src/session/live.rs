@@ -12,6 +12,7 @@
  * @warning
  */
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -29,13 +30,15 @@ use super::wait::{Plan, WaitCond, WaitOutcome, WaitState};
 use super::{lock, now_ms, CoreEvent, OutFrame, SessionInfo, SessionState, HISTORY_CAP};
 use crate::backend::{BackendError, BackendEvent, SessionBackend};
 use crate::log::{Direction, LogLine, LogWriter};
-use crate::permission::{check_permission, ClientInfo, CoreError, Op};
+use crate::permission::{check_permission, ClientInfo, CoreError, Op, Role};
 use crate::text::TextView;
 
 /* 后端放在 Option 里：关闭或退出后取出并丢弃，Drop 会释放子进程、串口等资源，
  * 同时丢掉它持有的事件发送端，让会话线程能等到 channel 关闭 */
 /* 日志 fsync 间隔 */
 const SYNC_INTERVAL: Duration = Duration::from_secs(1);
+/* 未完成的人类命令最多暂存 1 MiB；超出后只跳过该行日志，仍照常向后端发送输入 */
+const MAX_PENDING_HUMAN_INPUT_BYTES: usize = 1024 * 1024;
 
 pub(crate) type BackendSlot = Arc<Mutex<Option<Box<dyn SessionBackend>>>>;
 
@@ -71,6 +74,20 @@ struct LogSink {
     reported: bool,
 }
 
+/* 一条尚未按回车提交的人类输入；终端历史/光标控制序列会让当前行无法可靠还原 */
+#[derive(Default)]
+struct PendingHumanInput {
+    data: Vec<u8>,
+    cursor: usize,
+    invalid: bool,
+    escape: Vec<u8>,
+}
+
+enum HumanInputRecord {
+    Line(Vec<u8>),
+    Control(String),
+}
+
 /* 创建会话所需的静态信息，由 Manager 在 open 成功后填好 */
 pub(crate) struct SessionSpec {
     pub id: u32,
@@ -89,6 +106,7 @@ pub struct Session {
     backend: BackendSlot,
     dist: Mutex<Dist>,
     log: Mutex<LogSink>,
+    pending_human_input: Mutex<HashMap<u64, PendingHumanInput>>,
     input_enabled: AtomicBool,
     notify: Notify,
     events: broadcast::Sender<CoreEvent>,
@@ -181,6 +199,7 @@ impl Session {
                 dirty: false,
                 reported: false,
             }),
+            pending_human_input: Mutex::new(HashMap::new()),
             input_enabled: AtomicBool::new(true),
             notify: Notify::new(),
             events,
@@ -253,13 +272,309 @@ impl Session {
         let owned = data.to_vec();
         call_backend(&self.backend, move |b| b.write(&owned)).await?;
         /* 只记录真正写进后端的输入，日志里的 in 记录才能和设备实际收到的一致 */
-        self.log_line(&LogLine::Data {
-            ts_ms: ts(),
-            dir: Direction::In,
-            source: c.source(),
-            data: data.to_vec(),
-        });
+        if c.role == Role::Human && matches!(self.spec.kind.as_str(), "terminal" | "serial") {
+            self.record_human_input(c, data);
+        } else {
+            self.log_line(&LogLine::Data {
+                ts_ms: ts(),
+                dir: Direction::In,
+                source: c.source(),
+                data: data.to_vec(),
+            });
+        }
         Ok(())
+    }
+
+    fn record_human_input(&self, client: &ClientInfo, data: &[u8]) {
+        let mut records = Vec::new();
+        {
+            let mut pending_inputs = lock(&self.pending_human_input);
+            let input_enabled = self.input_enabled.load(Ordering::Acquire);
+            let remove_entry = {
+                let pending = pending_inputs.entry(client.conn_id).or_default();
+                for &byte in data {
+                    if !pending.escape.is_empty() {
+                        pending.escape.push(byte);
+                        if pending.escape.len() > 64 {
+                            pending.escape.clear();
+                            Self::invalidate_pending_input(pending);
+                            continue;
+                        }
+                        if pending.escape == b"\x1b[" || pending.escape == b"\x1bO" {
+                            continue;
+                        }
+                        if pending.escape.starts_with(b"\x1b[") {
+                            if (0x40..=0x7e).contains(&byte) {
+                                let sequence = std::mem::take(&mut pending.escape);
+                                if !Self::apply_input_escape(pending, &sequence) {
+                                    Self::invalidate_pending_input(pending);
+                                }
+                            }
+                            continue;
+                        }
+                        if pending.escape.starts_with(b"\x1bO") {
+                            if (0x40..=0x7e).contains(&byte) {
+                                let sequence = std::mem::take(&mut pending.escape);
+                                if !Self::apply_input_escape(pending, &sequence) {
+                                    Self::invalidate_pending_input(pending);
+                                }
+                            }
+                            continue;
+                        }
+                        pending.escape.clear();
+                        Self::invalidate_pending_input(pending);
+                        continue;
+                    }
+
+                    match byte {
+                        b'\r' | b'\n' => {
+                            if !pending.invalid && !pending.data.is_empty() {
+                                let mut line = std::mem::take(&mut pending.data);
+                                /* 文本日志按完整命令行呈现；实际写入后端的 CR/LF 不做改动 */
+                                line.push(b'\n');
+                                records.push(HumanInputRecord::Line(line));
+                            } else {
+                                pending.data.clear();
+                            }
+                            pending.cursor = 0;
+                            pending.invalid = false;
+                        }
+                        0x1b => pending.escape.push(byte),
+                        0x08 | 0x7f => Self::remove_previous_input_character(pending),
+                        0x01 => pending.cursor = 0,
+                        0x02 => Self::move_cursor_previous(pending),
+                        0x04 if pending.data.is_empty() => {
+                            records.push(HumanInputRecord::Control("Ctrl+D".to_string()));
+                        }
+                        0x04 => Self::delete_next_input_character(pending),
+                        0x05 => pending.cursor = pending.data.len(),
+                        0x06 => Self::move_cursor_next(pending),
+                        0x0c => records.push(HumanInputRecord::Control("Ctrl+L".to_string())),
+                        0x0b => pending.data.truncate(pending.cursor),
+                        0x15 => {
+                            pending.data.clear();
+                            pending.cursor = 0;
+                            pending.invalid = false;
+                            records.push(HumanInputRecord::Control("Ctrl+U".to_string()));
+                        }
+                        0x03 => {
+                            pending.data.clear();
+                            pending.cursor = 0;
+                            pending.invalid = false;
+                            records.push(HumanInputRecord::Control("Ctrl+C".to_string()));
+                        }
+                        0x17 => Self::remove_previous_input_word(pending),
+                        0x11 | 0x13 => {
+                            records.push(HumanInputRecord::Control(format!("Ctrl+{}", (b'A' + byte - 1) as char)))
+                        }
+                        0x09 if !pending.invalid => {
+                            if pending.data.len() < MAX_PENDING_HUMAN_INPUT_BYTES {
+                                Self::insert_input_byte(pending, byte);
+                            } else {
+                                Self::invalidate_pending_input(pending);
+                            }
+                        }
+                        0x1c..=0x1f => {
+                            let key = match byte {
+                                0x1c => "Ctrl+\\",
+                                0x1d => "Ctrl+]",
+                                0x1e => "Ctrl+^",
+                                _ => "Ctrl+_",
+                            };
+                            records.push(HumanInputRecord::Control(key.to_string()));
+                            Self::invalidate_pending_input(pending);
+                        }
+                        0x01..=0x1a => {
+                            records.push(HumanInputRecord::Control(format!("Ctrl+{}", (b'A' + byte - 1) as char)));
+                            Self::invalidate_pending_input(pending);
+                        }
+                        0x00..=0x1f => {}
+                        _ if !pending.invalid => {
+                            if pending.data.len() < MAX_PENDING_HUMAN_INPUT_BYTES {
+                                Self::insert_input_byte(pending, byte);
+                            } else {
+                                Self::invalidate_pending_input(pending);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                /* 暂停输入不撤销已经交给后端的写入；完整行照常记录，不完整行则丢弃。 */
+                if !input_enabled {
+                    pending.data.clear();
+                    pending.cursor = 0;
+                    pending.invalid = false;
+                    pending.escape.clear();
+                }
+                pending.data.is_empty() && !pending.invalid && pending.escape.is_empty()
+            };
+            if remove_entry {
+                pending_inputs.remove(&client.conn_id);
+            }
+        }
+
+        let source = client.source();
+        for record in records {
+            match record {
+                HumanInputRecord::Line(data) => self.log_line(&LogLine::Data {
+                    ts_ms: ts(),
+                    dir: Direction::In,
+                    source: source.clone(),
+                    data,
+                }),
+                HumanInputRecord::Control(key) => {
+                    self.log_event("input_control", json!({"source": source.clone(), "key": key}));
+                }
+            }
+        }
+    }
+
+    fn invalidate_pending_input(pending: &mut PendingHumanInput) {
+        pending.invalid = true;
+        pending.data.clear();
+        pending.cursor = 0;
+    }
+
+    fn insert_input_byte(pending: &mut PendingHumanInput, byte: u8) {
+        pending.data.insert(pending.cursor, byte);
+        pending.cursor += 1;
+    }
+
+    fn previous_character_start(data: &[u8], cursor: usize) -> usize {
+        if cursor == 0 {
+            return 0;
+        }
+        let mut start = cursor - 1;
+        while start > 0 && data[start] & 0b1100_0000 == 0b1000_0000 {
+            start -= 1;
+        }
+        start
+    }
+
+    fn next_character_end(data: &[u8], cursor: usize) -> usize {
+        let mut end = (cursor + 1).min(data.len());
+        while end < data.len() && data[end] & 0b1100_0000 == 0b1000_0000 {
+            end += 1;
+        }
+        end
+    }
+
+    fn move_cursor_previous(pending: &mut PendingHumanInput) {
+        pending.cursor = Self::previous_character_start(&pending.data, pending.cursor);
+    }
+
+    fn move_cursor_next(pending: &mut PendingHumanInput) {
+        pending.cursor = Self::next_character_end(&pending.data, pending.cursor);
+    }
+
+    fn move_cursor_previous_word(pending: &mut PendingHumanInput) {
+        while pending.cursor > 0 && matches!(pending.data[pending.cursor - 1], b' ' | b'\t') {
+            Self::move_cursor_previous(pending);
+        }
+        while pending.cursor > 0 {
+            let previous = Self::previous_character_start(&pending.data, pending.cursor);
+            if matches!(pending.data[previous], b' ' | b'\t') {
+                break;
+            }
+            pending.cursor = previous;
+        }
+    }
+
+    fn move_cursor_next_word(pending: &mut PendingHumanInput) {
+        while pending.cursor < pending.data.len() && !matches!(pending.data[pending.cursor], b' ' | b'\t') {
+            pending.cursor = Self::next_character_end(&pending.data, pending.cursor);
+        }
+        while pending.cursor < pending.data.len() && matches!(pending.data[pending.cursor], b' ' | b'\t') {
+            pending.cursor += 1;
+        }
+    }
+
+    /* 退格按 UTF-8 字符删除，避免中文输入只删掉最后一个编码字节 */
+    fn remove_previous_input_character(pending: &mut PendingHumanInput) {
+        if pending.cursor == 0 {
+            return;
+        }
+        let start = Self::previous_character_start(&pending.data, pending.cursor);
+        pending.data.drain(start..pending.cursor);
+        pending.cursor = start;
+    }
+
+    /* Ctrl+W 按当前光标删除前一个单词及光标前的空白 */
+    fn remove_previous_input_word(pending: &mut PendingHumanInput) {
+        let mut start = pending.cursor;
+        while start > 0 && matches!(pending.data[start - 1], b' ' | b'\t') {
+            start -= 1;
+        }
+        while start > 0 {
+            let previous = Self::previous_character_start(&pending.data, start);
+            if matches!(pending.data[previous], b' ' | b'\t') {
+                break;
+            }
+            start = previous;
+        }
+        pending.data.drain(start..pending.cursor);
+        pending.cursor = start;
+    }
+
+    fn delete_next_input_character(pending: &mut PendingHumanInput) {
+        if pending.cursor >= pending.data.len() {
+            return;
+        }
+        let end = Self::next_character_end(&pending.data, pending.cursor);
+        pending.data.drain(pending.cursor..end);
+    }
+
+    fn apply_input_escape(pending: &mut PendingHumanInput, sequence: &[u8]) -> bool {
+        match sequence {
+            b"\x1b[200~" | b"\x1b[201~" => true,
+            b"\x1b[D" | b"\x1bOD" => {
+                Self::move_cursor_previous(pending);
+                true
+            }
+            b"\x1b[1;3D" | b"\x1b[1;5D" => {
+                Self::move_cursor_previous_word(pending);
+                true
+            }
+            b"\x1b[C" | b"\x1bOC" => {
+                Self::move_cursor_next(pending);
+                true
+            }
+            b"\x1b[1;3C" | b"\x1b[1;5C" => {
+                Self::move_cursor_next_word(pending);
+                true
+            }
+            b"\x1b[H" | b"\x1b[1~" | b"\x1b[7~" | b"\x1bOH" => {
+                pending.cursor = 0;
+                true
+            }
+            b"\x1b[1;5H" => {
+                pending.cursor = 0;
+                true
+            }
+            b"\x1b[F" | b"\x1b[4~" | b"\x1b[8~" | b"\x1bOF" => {
+                pending.cursor = pending.data.len();
+                true
+            }
+            b"\x1b[1;5F" => {
+                pending.cursor = pending.data.len();
+                true
+            }
+            b"\x1b[3~" => {
+                Self::delete_next_input_character(pending);
+                true
+            }
+            /* 上下方向键会切换设备端历史命令，当前行内容无法从按键流还原。 */
+            b"\x1b[A" | b"\x1b[B" | b"\x1bOA" | b"\x1bOB" => false,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn discard_pending_input(&self, conn_id: u64) {
+        lock(&self.pending_human_input).remove(&conn_id);
+    }
+
+    fn discard_all_pending_input(&self) {
+        lock(&self.pending_human_input).clear();
     }
 
     /**
@@ -299,6 +614,9 @@ impl Session {
         check_permission(c, Op::SetInput)?;
         if self.input_enabled.swap(enabled, Ordering::AcqRel) == enabled {
             return Ok(());
+        }
+        if !enabled {
+            self.discard_all_pending_input();
         }
         self.log_event("input", json!({"enabled": enabled, "source": c.source()}));
         let _ = self.events.send(CoreEvent::InputChanged {
@@ -345,6 +663,7 @@ impl Session {
      */
     pub fn unsubscribe(&self, conn_id: u64) {
         lock(&self.dist).subs.retain(|s| s.conn_id != conn_id);
+        self.discard_pending_input(conn_id);
     }
 
     /**
@@ -458,6 +777,7 @@ impl Session {
 
     /* 被 close/shutdown 移出管理器：唤醒等待者并丢掉所有订阅者的发送端 */
     pub(crate) fn mark_closed(&self) {
+        self.discard_all_pending_input();
         {
             let mut d = lock(&self.dist);
             d.closed = true;

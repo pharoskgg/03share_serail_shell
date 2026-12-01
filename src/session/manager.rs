@@ -225,6 +225,14 @@ impl Manager {
         sessions.iter().map(|s| s.info()).collect()
     }
 
+    /* 连接断开时丢弃尚未按回车提交的人类输入 */
+    pub(crate) fn discard_client_pending_input(&self, conn_id: u64) {
+        let sessions: Vec<Arc<Session>> = lock(&self.table).sessions.values().cloned().collect();
+        for session in sessions {
+            session.discard_pending_input(conn_id);
+        }
+    }
+
     /**
      * @brief  查找会话
      * @param[in] key  十进制 id 或会话名，先按 id 匹配
